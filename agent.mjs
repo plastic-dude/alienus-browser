@@ -222,15 +222,17 @@ async function beatCaptcha(kind) {
   let round = 0;
   while (Date.now() - started < budget) {
     round++;
+    // Alienus's brain sends the tactics that keep failing on this site (captcha_skip); skipped in the first 2 rounds only
+    const skip = new Set(round <= 2 ? (cfg.captcha_skip ?? []) : []);
     // 1. many checks pass on their own with a real-looking browser: wait, move the mouse a little
     await moveTo(rnd(200, 1000), rnd(150, 700)); await sleep(rnd(2500, 5000));
     if (await solved(kind)) { await logIt('wait', true); return 'solved'; }
     // 2. the checkbox
-    if (kind === 'turnstile' || kind === 'interstitial') { if (await clickInFrame(/challenges\.cloudflare\.com/, 'input[type=checkbox], label, body')) { await sleep(rnd(4000, 7000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
-    if (kind.startsWith('recaptcha')) { if (await clickInFrame(/recaptcha\/(api2|enterprise)\/anchor/, '#recaptcha-anchor')) { await sleep(rnd(2500, 4500)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
-    if (kind === 'hcaptcha') { if (await clickInFrame(/hcaptcha\.com.*(checkbox|frame=checkbox)/, '#checkbox')) { await sleep(rnd(3000, 5000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
+    if ((kind === 'turnstile' || kind === 'interstitial') && !skip.has('checkbox')) { if (await clickInFrame(/challenges\.cloudflare\.com/, 'input[type=checkbox], label, body')) { await sleep(rnd(4000, 7000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
+    if (kind.startsWith('recaptcha') && !skip.has('checkbox')) { if (await clickInFrame(/recaptcha\/(api2|enterprise)\/anchor/, '#recaptcha-anchor')) { await sleep(rnd(2500, 4500)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
+    if (kind === 'hcaptcha' && !skip.has('checkbox')) { if (await clickInFrame(/hcaptcha\.com.*(checkbox|frame=checkbox)/, '#checkbox')) { await sleep(rnd(3000, 5000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
     // 3. reCAPTCHA audio challenge: Alienus transcribes the clip (Whisper) and we type it
-    if (kind.startsWith('recaptcha') && !tried.includes('audio-blocked')) {
+    if (kind.startsWith('recaptcha') && !tried.includes('audio-blocked') && !skip.has('audio')) {
       const bf = await frameOf(/recaptcha\/(api2|enterprise)\/bframe/);
       if (bf) {
         try {
@@ -249,7 +251,7 @@ async function beatCaptcha(kind) {
     // 4. vision: Gemini looks at the challenge and says where to click / drag / what to type
     const re = kind.startsWith('recaptcha') ? /recaptcha\/(api2|enterprise)\/bframe/ : kind === 'hcaptcha' ? /hcaptcha\.com.*challenge/ : kind === 'turnstile' ? /challenges\.cloudflare\.com/ : null;
     const f = re ? await frameOf(re) : null; const fe = f ? await f.frameElement().catch(() => null) : null; const box = fe ? await fe.boundingBox() : { x: 0, y: 0, width: 1440, height: 900 };
-    if (box) {
+    if (box && !skip.has('vision')) {
       const v = await call('captcha_vision', { kind, round, shot: await shotOf(re), size: [Math.round(box.width), Math.round(box.height)] });
       if (v.clicks?.length || v.drag || v.text) {
         for (const [x, y] of (v.clicks ?? []).slice(0, 16)) { await humanClickAt(box.x + x * box.width / 1000, box.y + y * box.height / 1000); await sleep(rnd(250, 600)); }

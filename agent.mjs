@@ -75,7 +75,7 @@ async function openBrowser(fresh = false) {
 // Every visible interactive element in every frame gets an id (f<frame>e<n>), with what it is and its label.
 const INDEX_JS = () => {
   const out = []; let n = 0;
-  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0' && r.bottom > -50 && r.top < innerHeight * 3; };
+  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); const custom = el.tagName === 'INPUT' && /checkbox|radio/.test(el.type); return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && (s.opacity !== '0' || custom) && r.bottom > -50 && r.top < innerHeight * 3; };
   const labelOf = (el) => {
     let t = el.getAttribute('aria-label') || '';
     if (!t && el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
@@ -279,6 +279,13 @@ async function act(a) {
   if (t === 'select') { const l = locate(a.id); await l.selectOption({ label: a.option }).catch(async () => l.selectOption(a.option)); return 'selected'; }
   if (t === 'check') { const l = locate(a.id); await humanClick(l); return 'toggled'; }
   if (t === 'upload') { const f = cfg.files?.find((x) => x.path === a.file); if (!f) return `file ${a.file} not available`; const p = `/tmp/up/${f.path.split('/').pop()}`; fs.mkdirSync('/tmp/up', { recursive: true }); fs.writeFileSync(p, Buffer.from(f.b64, 'base64')); await locate(a.id).setInputFiles(p); return `uploaded ${f.path}`; }
+  if (t === 'click_xy') { // vision fallback: a point on the screenshot (0-1000 grid); never on a pay/buy control
+    const vp = await page.evaluate(() => [innerWidth, innerHeight]);
+    const x = Math.round(a.x * vp[0] / 1000), y = Math.round(a.y * vp[1] / 1000);
+    const what = await page.evaluate(([x, y]) => { const e = document.elementFromPoint(x, y); return e ? ((e.closest('button,a,[role=button],label') || e).innerText || e.getAttribute('aria-label') || e.value || '').slice(0, 120) : ''; }, [x, y]);
+    if (/\b(pay|buy|purchase|checkout|place order|subscribe|donate|upgrade|start (free )?trial|add (a )?card)\b/i.test(what)) return `blocked: that point is a payment control ("${what.slice(0, 40)}")`;
+    await humanClickAt(x, y); await sleep(rnd(900, 1600)); return `clicked at ${x},${y} on "${what.slice(0, 60)}"`;
+  }
   if (t === 'press') { await page.keyboard.press(a.key); await sleep(rnd(600, 1200)); return `pressed ${a.key}`; }
   if (t === 'scroll') { const dy = (a.direction === 'up' ? -1 : 1) * (a.amount ?? 700); await moveTo(rnd(400, 1000), rnd(300, 600)); await page.mouse.wheel(0, dy); await sleep(rnd(500, 1000)); return 'scrolled'; }
   if (t === 'back') { await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {}); return 'went back'; }

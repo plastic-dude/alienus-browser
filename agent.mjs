@@ -115,6 +115,22 @@ export function captchaKind(frames) {
   return null;
 }
 
+// An unsolved captcha right now: a widget whose response field is still empty, or a blocking interstitial.
+const WIDGET_JS = () => {
+  const f = (sel) => [...document.querySelectorAll(sel)];
+  const empty = (sel) => { const els = f(sel); return els.length ? els.some((e) => !e.value) : null; };
+  const t = empty('[name="cf-turnstile-response"]'), g = empty('textarea[name="g-recaptcha-response"]'), h = empty('textarea[name="h-captcha-response"], [name="h-captcha-response"]');
+  return { t, g, h };
+};
+async function captchaNow(title = '', text = '') {
+  const w = await page.evaluate(WIDGET_JS).catch(() => ({}));
+  if (w.t) return 'turnstile'; if (w.g) return 'recaptcha'; if (w.h) return 'hcaptcha';
+  if (w.t === false || w.g === false || w.h === false) return null; // widgets present and solved
+  const k = captchaKind(page.frames().map((f) => f.url()));
+  if (k === 'arkose') return k;
+  if (/just a moment|checking your browser|verify you are human|attention required|are you a robot/i.test(title + ' ' + text.slice(0, 400))) return k || 'interstitial';
+  return null;
+}
 async function observe() {
   const frames = page.frames();
   const items = [], texts = [];
@@ -129,8 +145,7 @@ async function observe() {
       if (r.text) texts.push(fi === 0 ? r.text : `[frame ${f.url().slice(0, 80)}]\n${r.text.slice(0, 1500)}`);
     } catch { /* cross-origin or detached */ }
   }
-  const frameUrls = frames.map((f) => f.url());
-  const cap = captchaKind(frameUrls) || (/just a moment|checking your browser|verify you are human|are you a robot/i.test(main.title + ' ' + (texts[0] ?? '').slice(0, 400)) ? 'interstitial' : null);
+  const cap = await captchaNow(main.title, texts[0] ?? '');
   const shot = (await page.screenshot({ type: 'jpeg', quality: 55, timeout: 15000 }).catch(() => null))?.toString('base64') ?? null;
   return { url: page.url(), title: main.title, scroll: main.scroll, items, text: texts.join('\n\n').slice(0, 9000), tabs: tabs.map((t) => t.url().slice(0, 120)), captcha: cap, shot };
 }
@@ -187,10 +202,11 @@ async function clickInFrame(re, sel) {
 async function solved(kind) {
   if (kind === 'recaptcha' || kind === 'recaptcha-challenge') {
     const f = await frameOf(/recaptcha\/(api2|enterprise)\/anchor/);
-    if (f) return (await f.locator('#recaptcha-anchor').getAttribute('aria-checked').catch(() => null)) === 'true';
+    if (f && (await f.locator('#recaptcha-anchor').getAttribute('aria-checked').catch(() => null)) === 'true') return true;
   }
-  const o = await observe();
-  return !o.captcha;
+  const title = await page.title().catch(() => '');
+  const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 400)).catch(() => '');
+  return !(await captchaNow(title, text));
 }
 async function shotOf(re) {
   const f = re ? await frameOf(re) : null;
@@ -302,6 +318,10 @@ async function main() {
     let finished = false;
     for (const a of list) {
       if (a.type === 'done') { await finish(a, o); finished = true; break; }
+      if (a.type === 'ask_david' && a.kind === 'captcha') { // never ask before trying: run the strategies on whatever is there
+        const k = (await captchaNow()) || captchaKind(page.frames().map((f) => f.url())) || 'turnstile';
+        if ((await beatCaptcha(k)) === 'solved') { results.push('captcha passed by itself (no need to ask David)'); break; }
+      }
       if (a.type === 'ask_david') { const ans = await askDavid({ kind: a.kind ?? 'info', question: a.question, shot: o.shot }); results.push(ans ? `David answered: "${ans}"` : 'David did not answer in time'); if (!ans && cfg.pause_if_unanswered) { await finish({ type: 'done', success: false, waiting: true, summary: `waiting for David: ${a.question}` }, o); finished = true; } break; }
       if (a.type === 'post_approval') { // public post in David's name: the card is with David; wait for Post / Edit / Skip
         const ans = await waitAnswer(cfg.post_wait_seconds ?? 900);

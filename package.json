@@ -1,0 +1,1 @@
+{ "name": "alienus-browser", "private": true, "type": "module", "version": "1.0.0", "dependencies": { "patchright": "1.66.1" } }

@@ -479,6 +479,10 @@ async function openScreen(task) {
   $('orb').hidden = false; placeOrb(orbPos, false); wakeOrb();
   headerButtons(); labelMode(); ptrLabel(); fitLabel();
   layout(); tick(); haptic('medium');
+  // v95: say honestly when the pick couldn't be honoured (a browser that didn't start, a server that didn't come up)
+  const r = sess.ran, a = r?.asked;
+  if (r?.engine_error) toast(r.engine_error, 6000);
+  else if (a && r?.exit && a.exit !== r.exit) toast(`${exitName(a.exit)} didn't come up, so this runs on ${exitName(r.exit)}${r.ip ? ` (${r.ip})` : ''}.`, 6000);
   connect();
 }
 async function start() {

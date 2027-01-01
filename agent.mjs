@@ -60,8 +60,19 @@ async function openBrowser(fresh = false) {
     args: ['--window-size=1440,900', '--window-position=0,0', '--lang=en-US', '--disable-dev-shm-usage'],
     locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, permissions: [] };
   ctx = null;
-  if (!process.env.BW_NO_CHROME && fs.existsSync('/opt/google/chrome/chrome')) ctx = await chromium.launchPersistentContext(dir, { ...opts, channel: 'chrome' }).then((c) => { cfg.engine = 'chrome'; return c; }).catch(() => null);
+  // v95 launcher: David picks the browser. Firefox and WebKit come from plain Playwright (same version; the container
+  // ships their builds); Patchright's stealth patches exist for Chromium/Chrome only.
+  const pref = cfg.engine_pref;
+  if (pref === 'firefox' || pref === 'webkit') {
+    try {
+      const pw = await import('playwright');
+      ctx = await pw[pref].launchPersistentContext(dir, { proxy, headless: false, viewport: { width: 1440, height: 860 }, locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, ...(pref === 'firefox' ? { args: ['-width', '1440', '-height', '900'] } : {}) });
+      cfg.engine = pref;
+    } catch (e) { log('engine', pref, e?.message); cfg.engine_error = `${pref} did not start (${String(e?.message ?? e).split('\n')[0].slice(0, 120)}); using Chrome`; ctx = null; }
+  }
+  if (!ctx && pref !== 'chromium' && !process.env.BW_NO_CHROME && fs.existsSync('/opt/google/chrome/chrome')) ctx = await chromium.launchPersistentContext(dir, { ...opts, channel: 'chrome' }).then((c) => { cfg.engine = 'chrome'; return c; }).catch(() => null);
   if (!ctx) { ctx = await chromium.launchPersistentContext(dir, opts); cfg.engine = 'chromium'; }
+  if (cfg.engine === 'firefox' || cfg.engine === 'webkit') await sleep(500);
   ctx.setDefaultTimeout(20_000);
   if (cfg.storage && !fresh) {
     try { const st = JSON.parse(cfg.storage); if (st.cookies?.length) await ctx.addCookies(st.cookies.filter((c) => c.name && c.domain)); cfg.origins = st.origins ?? []; } catch { /* bad session */ }
@@ -292,6 +303,51 @@ async function beatCaptcha(kind) {
   }
 }
 
+// ---------- v95 desktop: a neutral home page, and the Mini App's address bar / back / forward / tabs ----------
+export const HOME_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>New tab</title><style>
+html,body{height:100%;margin:0;background:#101218;color:#e8eaf0;font:16px system-ui,-apple-system,Segoe UI,sans-serif}
+main{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px}
+h1{font-weight:600;font-size:28px;margin:0;letter-spacing:.3px}#clock{color:#8a90a2;font-size:15px}
+form{width:min(620px,86vw)}input{width:100%;box-sizing:border-box;padding:14px 18px;border-radius:26px;border:1px solid #2a2f3c;background:#181b24;color:#fff;font-size:17px;outline:none}
+input:focus{border-color:#4a8cff}</style></head><body><main><h1>👽 Your desktop</h1><div id="clock"></div>
+<form action="https://www.google.com/search" method="get"><input name="q" placeholder="Search or type an address in the bar above" autocomplete="off"></form></main>
+<script>const c=document.getElementById('clock');const t=()=>{c.textContent=new Date().toLocaleString([], {weekday:'long',hour:'2-digit',minute:'2-digit'})};t();setInterval(t,15000);</script></body></html>`;
+export async function showHome(p) { await p.setContent(HOME_HTML, { waitUntil: 'domcontentloaded' }).catch(() => {}); }
+const liveTabs = () => tabs.filter((t) => !t.isClosed());
+/** Every open tab with its title and URL; the one Chrome shows (visible) is active. */
+export async function tabList() {
+  const list = liveTabs().slice(0, 12);
+  const out = [];
+  for (const t of list) {
+    const vis = await Promise.race([t.evaluate(() => document.visibilityState).catch(() => 'hidden'), sleep(400).then(() => 'unknown')]);
+    const title = await Promise.race([t.title().catch(() => ''), sleep(400).then(() => '')]);
+    out.push({ title, url: t.url(), active: vis === 'visible' });
+  }
+  const front = out.findIndex((x) => x.active);
+  if (front >= 0) page = list[front]; // David clicked Chrome's own tab strip on the screen: follow it
+  else if (out.length) out[Math.max(0, list.indexOf(page))].active = true;
+  return out;
+}
+/** One command from the Mini App: goto / back / forward / reload / newtab / switch / close / home. */
+export async function runNav(c) {
+  const list = liveTabs();
+  const act = list.includes(page) ? page : (list[list.length - 1] ?? page);
+  const nav = (p, url) => p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  if (c.op === 'goto' && c.url) { await act.bringToFront().catch(() => {}); if (c.url === 'about:blank') await showHome(act); else await nav(act, c.url); page = act; return; }
+  if (c.op === 'back') { await act.goBack({ timeout: 15000 }).catch(() => {}); return; }
+  if (c.op === 'forward') { await act.goForward({ timeout: 15000 }).catch(() => {}); return; }
+  if (c.op === 'reload') { await act.reload({ timeout: 20000 }).catch(() => {}); return; }
+  if (c.op === 'home') { await showHome(act); return; }
+  if (c.op === 'newtab') { if (list.length >= 12) return; const p = await ctx.newPage(); await p.bringToFront().catch(() => {}); if (c.url) await nav(p, c.url); else await showHome(p); page = p; return; }
+  const t = list[c.tab];
+  if (!t) return;
+  if (c.op === 'switch') { await t.bringToFront().catch(() => {}); page = t; return; }
+  if (c.op === 'close') {
+    if (list.length === 1) { await showHome(t); return; } // never close the last window
+    await t.close().catch(() => {});
+    const rest = liveTabs(); page = rest[Math.min(c.tab, rest.length - 1)] ?? rest[0]; await page?.bringToFront().catch(() => {});
+  }
+}
 // ---------- live takeover (David drives from the Telegram Mini App) ----------
 /** Open the screen for David, wait until he taps Done (or 30 minutes), close it, and report what changed. */
 async function takeover(why, mode = 'control', o = {}) {
@@ -300,13 +356,18 @@ async function takeover(why, mode = 'control', o = {}) {
   try { tk = await startTakeover(); }
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e) }; }
   const started = Date.now();
-  const r = await call('takeover_ready', { ...tk.secrets, why, mode, url: page.url(), captcha: before, site: siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  const r = await call('takeover_ready', { ...tk.secrets, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
+  const maxMs = Math.min(60, Math.max(5, Number(cfg.takeover_minutes ?? SESSION_MAX_MS / 60000))) * 60_000;
+  let ack = 0, lastThumb = 0;
   if (!r.error && !r.stop) {
     const waitOpen = (cfg.takeover_open_seconds ?? 600) * 1000; // nobody opened it in 10 min: close and pause (David can reopen)
-    while (Date.now() - started < SESSION_MAX_MS) {
-      await sleep(4000);
-      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url() });
+    while (Date.now() - started < maxMs) {
+      await sleep(tk.state.conns > 0 ? 1500 : 4000); // v95: snappier while David is on it (his address bar / tabs)
+      let thumb; // v95 session switcher: a small picture of each desktop every ~30 s
+      if (cfg.desktop && Date.now() - lastThumb > 30_000) { lastThumb = Date.now(); thumb = (await page.screenshot({ type: 'jpeg', quality: 18, timeout: 5000 }).catch(() => null))?.toString('base64'); }
+      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb });
+      for (const c of p.cmds ?? []) { if (Number(c.seq) <= ack) continue; try { await runNav(c); } catch (e) { log('nav', e?.message); } ack = Number(c.seq); }
       if (p.stop) { outcome = 'stopped'; break; }
       if (p.state === 'done' || p.state === 'skip') { outcome = p.state; break; }
       if (!tk.state.everConnected && Date.now() - started > waitOpen) { outcome = 'unopened'; break; }
@@ -479,6 +540,7 @@ async function main() {
   await openBrowser();
   const first = cfg.resume_url || cfg.start_url;
   if (first) await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
+  else if (cfg.desktop) await showHome(page); // v95 /screen: a neutral home page, not any task's site
   let last = cfg.resume_note ?? 'started', steps = 0;
   const o2 = { deadline: Date.now() + (cfg.max_minutes ?? 40) * 60_000 };
   while (Date.now() < o2.deadline && steps < (cfg.max_steps ?? 60)) {

@@ -1,10 +1,13 @@
-// Alienus live screen: a Telegram Mini App. It proves who is opening it with Telegram's signed initData (checked by
-// Alienus with the bot token; only David's user id gets through) and only then receives the one-time tunnel address and
-// VNC password for this session. Nothing secret is in this page or its URL.
+// Alienus desktop: a Telegram Mini App. v95: screen first (the remote screen owns the viewport), Telegram's own header
+// buttons (Back = hand back, Settings = options), one small draggable orb with a compact icon row, an 18px status chip,
+// an address bar + tab strip sheet, a session switcher, and a launcher (browser x server x profile x start page).
+// Who is opening it is proved by Telegram's signed initData (checked by Alienus; only David's user id). Nothing secret is
+// in this page or its URL: the tunnel address and VNC password arrive only after that check.
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
 import { Gestures, baseSize, clampPan } from './touch.js';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -12,82 +15,95 @@ const params = new URLSearchParams(location.search);
 const FN = /^agent(-staging)?$/.test(params.get('fn') ?? '') ? params.get('fn') : 'agent';
 const API = `https://gzcszxeuwnzvdsojbuqc.supabase.co/functions/v1/${FN}`;
 const ticket = new URLSearchParams(location.hash.slice(1)).get('t'); // plain-link fallback only (single use)
-const haptic = (k = 'light') => { try { k === 'success' || k === 'error' ? tg?.HapticFeedback?.notificationOccurred(k) : tg?.HapticFeedback?.impactOccurred(k); } catch { /* old client */ } };
-const status = (t) => { $('status').textContent = t; };
+const haptic = (k = 'light') => { try { k === 'success' || k === 'error' || k === 'warning' ? tg?.HapticFeedback?.notificationOccurred(k) : tg?.HapticFeedback?.impactOccurred(k); } catch { /* old client */ } };
 const show = (t) => { $('msg').hidden = !t; if (t) $('msg').textContent = t; };
+let toastT = null;
+const toast = (t, ms = 2200) => { const el = $('toast'); el.textContent = t; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { el.hidden = true; }, ms); };
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 let sess = null, rfb = null, mode = 'control', closing = false, switching = false, connectedWith = null;
-// v92 view + pointer prefs (remembered on this phone, and in Telegram's cloud storage when available)
 const pref = { get: (k, d) => { try { return localStorage.getItem('alienus.' + k) ?? d; } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem('alienus.' + k, v); } catch { /* private mode */ } try { tg?.CloudStorage?.setItem?.('alienus_' + k, v); } catch { /* old client */ } } };
 let pointer = pref.get('pointer', 'touch') === 'cursor' ? 'cursor' : 'touch';
 let fit = pref.get('fit', 'fit') === 'fill' ? 'fill' : 'fit';
 const view = { z: 1, x: 0, y: 0 };
-const cur = { fx: 720, fy: 450 }; // trackpad cursor, in remote screen pixels
+const cur = { fx: 720, fy: 450 };
 const auth = () => ({ initData: tg?.initData || '', ticket: ticket || '' });
-
 async function post(route, body) {
   const r = await fetch(`${API}?route=${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...auth(), ...body }) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `error ${r.status}`);
+  if (!r.ok && r.status !== 202) throw new Error(j.error || `error ${r.status}`);
   return j;
 }
+// Telegram theme -> our glass
+function applyTheme() {
+  const p = tg?.themeParams ?? {}, root = document.documentElement.style;
+  const set = (k, v) => { if (v) root.setProperty(k, v); };
+  set('--tg-theme-bg-color', p.bg_color); set('--tg-theme-text-color', p.text_color); set('--tg-theme-hint-color', p.hint_color);
+  set('--tg-theme-button-color', p.button_color); set('--tg-theme-button-text-color', p.button_text_color); set('--tg-theme-secondary-bg-color', p.secondary_bg_color);
+  const top = (tg?.safeAreaInset?.top ?? 0) + (tg?.contentSafeAreaInset?.top ?? 0);
+  root.setProperty('--safe-top', `${top}px`);
+}
+const menuBtn = (a) => document.querySelector(`#menu [data-act="${a}"]`);
 
+// ---------- connection ----------
 function connect() {
   if (rfb) { try { rfb.disconnect(); } catch { /* gone */ } rfb = null; }
-  // v92: one connection with the full password whenever we have it; Watch only is then a local switch (no reconnect)
+  $('screen').innerHTML = '';
   connectedWith = sess.full ? 'full' : 'view';
-  const pw = sess.full || sess.view;
-  status(mode === 'watch' ? 'Watching · connecting…' : 'Connecting…');
-  rfb = new RFB($('screen'), sess.wss, { credentials: { password: pw }, shared: true });
+  rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
-  rfb.addEventListener('connect', () => { switching = false; show(''); tick(); layout(); waitFb(); });
-  rfb.addEventListener('disconnect', (e) => { if (closing || switching) return; status('Disconnected'); show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…'); if (!e.detail?.clean) setTimeout(() => { if (!closing && Date.now() < sess.expires) connect(); }, 2500); });
+  rfb.addEventListener('connect', () => { switching = false; show(''); chipShow(3000); layout(); waitFb(); });
+  rfb.addEventListener('disconnect', (e) => { if (closing || switching) return; show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…'); if (!e.detail?.clean) setTimeout(() => { if (!closing && Date.now() < sess.expires) connect(); }, 2500); });
   rfb.addEventListener('securityfailure', () => { show('This screen link is no longer valid.'); });
 }
-
-let tickTimer = null;
-function tick() {
-  clearTimeout(tickTimer);
-  const left = Math.max(0, sess.expires - Date.now());
+// ---------- the 18px status chip ----------
+let chipT = null, tickT = null;
+function chipText() {
+  const left = Math.max(0, (sess?.expires ?? 0) - Date.now());
   const m = Math.floor(left / 60000), s = Math.floor((left % 60000) / 1000);
-  status(`${mode === 'watch' ? '👁 Watching' : '🖐 You have control'} · ${m}:${String(s).padStart(2, '0')} left`);
-  if (left <= 0) { closing = true; show('Time is up (30 minutes). Alienus has the browser back.'); try { rfb?.disconnect(); } catch { /* gone */ } return; }
-  if (!closing) tickTimer = setTimeout(tick, 1000);
+  return `${mode === 'watch' ? '👁 Watching' : '🖐 You have control'} · ${m}:${String(s).padStart(2, '0')}`;
 }
-
+function chipShow(ms = 3000) {
+  if (!sess) return;
+  const el = $('chip'); el.hidden = false; el.classList.remove('gone'); el.textContent = chipText();
+  clearTimeout(chipT); if (ms) chipT = setTimeout(() => { if (!lastMinutes()) el.classList.add('gone'); }, ms);
+}
+const lastMinutes = () => sess && sess.expires - Date.now() < 120_000;
+function tick() {
+  clearTimeout(tickT);
+  if (!sess) return;
+  const el = $('chip'); el.textContent = chipText(); el.classList.toggle('warn', lastMinutes());
+  if (lastMinutes() && el.classList.contains('gone')) { el.classList.remove('gone'); haptic('warning'); }
+  if (Date.now() >= sess.expires) { closing = true; show('Time is up. Alienus has the browser back.'); try { rfb?.disconnect(); } catch { /* gone */ } return; }
+  if (!closing) tickT = setTimeout(tick, 1000);
+}
 async function done(action = 'done') {
-  if (closing) return;
+  if (closing || !sess) return;
   closing = true; haptic('success');
-  try { tg?.MainButton?.showProgress?.(); } catch { /* old client */ }
-  try { await post('screen-done', { task: sess?.task, action }); } catch { /* Alienus also notices on its side */ }
+  try { await post('screen-done', { task: sess.task, action }); } catch { /* Alienus also notices */ }
   try { rfb?.disconnect(); } catch { /* gone */ }
-  show('Handed back. Alienus carries on from here.');
+  show(action === 'skip' ? 'Closed.' : 'Handed back. Alienus carries on from here.');
   setTimeout(() => { try { tg?.close(); } catch { /* not in Telegram */ } }, 700);
 }
-
-/** v92: Watch only <-> control IN PLACE. The session stays open; with the full password it is a local switch. */
 async function setMode(m) {
   if (m === mode || !sess) return;
-  const prev = mode; mode = m; haptic('medium');
-  labelMode();
+  const prev = mode; mode = m; haptic('medium'); labelMode();
   if (mode === 'watch') { if (rfb) rfb.viewOnly = true; hideKb(); }
   else if (connectedWith === 'full') { if (rfb) rfb.viewOnly = false; }
-  else { // opened in watch mode: fetch the control password once, then reconnect quietly
+  else {
     try { await post('screen-mode', { task: sess.task, mode: 'control' }); const s2 = await post('screen-auth', { task: sess.task }); if (!s2.full) throw new Error('no control on this link'); sess.full = s2.full; }
-    catch (e) { mode = prev; labelMode(); show(''); status(`Couldn't take control: ${e.message}`); setTimeout(tick, 2500); return; }
+    catch (e) { mode = prev; labelMode(); toast(`Couldn't take control: ${e.message}`); return; }
     switching = true; connect(); return;
   }
   post('screen-mode', { task: sess.task, mode }).catch(() => {});
-  tick();
+  chipShow();
 }
 function labelMode() {
-  const label = mode === 'watch' ? '🖐 Take control' : '👁 Watch only';
-  $('modeBtn').textContent = label;
-  try { if (tg?.SecondaryButton) tg.SecondaryButton.setText(label); } catch { /* old client */ }
-  $('kbBtn').disabled = mode === 'watch'; $('kbBtn').style.opacity = mode === 'watch' ? '.45' : ''; // nothing to type while watching
+  const w = menuBtn('watch'); if (w) { w.textContent = mode === 'watch' ? '🖐' : '👁'; w.title = mode === 'watch' ? 'Take control' : 'Watch only'; }
+  const k = menuBtn('kb'); if (k) k.disabled = mode === 'watch';
+  for (const a of ['nav']) { const b = menuBtn(a); if (b) b.disabled = mode === 'watch' || !sess?.nav; }
 }
-
 // ---- on-screen keyboard: a hidden input takes the phone's keyboard; keys go to the remote browser ----
 const kb = $('kb');
 const send = (sym, code) => { if (rfb && mode !== 'watch') rfb.sendKey(sym, code); };
@@ -116,7 +132,7 @@ function vvShrink() { // how much shorter the visible area is than the tallest w
 }
 // keyboard really on screen: the visual viewport shrank by more than a toolbar; without visualViewport, fall back to focus
 const kbShown = () => window.visualViewport ? vvShrink() > 120 : kbOpen();
-const kbLabel = () => { const on = kbShown(); $('kbBtn').classList.toggle('on', on); $('kbBtn').setAttribute('aria-pressed', String(on)); $('kbBtn').textContent = on ? '⌨️ Hide keyboard' : '⌨️ Keyboard'; };
+const kbLabel = () => { const on = kbShown(); const b = menuBtn('kb'); if (b) { b.classList.toggle('on', on); b.title = on ? 'Hide keyboard' : 'Keyboard'; } };
 const tgHideKb = () => { try { if (tg?.hideKeyboard && tg.isVersionAtLeast?.('9.1')) { tg.hideKeyboard(); return true; } } catch { /* old client */ } return false; };
 function hideKb() {
   wantKb = false; guardUntil = Date.now() + 1500;
@@ -140,13 +156,13 @@ function showKb() {
 document.addEventListener('focusin', (e) => {
   const t = e.target;
   if (wantKb && t === kb) return;
+  if (t?.closest?.('.sheet, #launcher')) return; // v95: the address bar and the launcher are real inputs
   if (t === kb || /^(INPUT|TEXTAREA|SELECT)$/.test(t?.tagName ?? '') || t?.isContentEditable || (Date.now() < guardUntil && t !== sink)) {
     try { t.blur?.(); } catch { /* gone */ } kb.readOnly = true; if (Date.now() < guardUntil) tgHideKb(); kbLabel();
   }
 }, true);
 kb.addEventListener('focus', kbLabel); kb.addEventListener('blur', () => setTimeout(kbLabel, 0));
-$('kbBtn').addEventListener('pointerdown', (e) => e.preventDefault()); // keep focus where it is until the click decides
-$('kbBtn').addEventListener('click', () => { haptic(); if (kbShown() || kbOpen() || wantKb) hideKb(); else showKb(); });
+const toggleKb = () => { haptic(); if (kbShown() || kbOpen() || wantKb) hideKb(); else showKb(); };
 // the real keyboard drives the button; if iOS re-opens it when nobody asked, put it away again (at most twice in a row)
 function kbSync() {
   const shown = kbShown();
@@ -158,28 +174,22 @@ function kbSync() {
 window.visualViewport?.addEventListener('resize', kbSync);
 try { tg?.onEvent?.('viewportChanged', kbSync); } catch { /* old client */ }
 document.addEventListener('touchstart', (e) => {
-  if (!(kbShown() || kbOpen()) || e.target.closest?.('#bar')) return;
+  if (!(kbShown() || kbOpen()) || e.target.closest?.('#menu, #orb, .sheet')) return;
   const t = e.touches[0], c = canvasRect();
   const onScreen = c && t.clientX >= c.left && t.clientX <= c.right && t.clientY >= c.top && t.clientY <= c.bottom && e.target.closest?.('#wrap');
   if (!onScreen) { e.preventDefault(); e.stopPropagation(); hideKb(); }
 }, { capture: true, passive: false });
 kb.readOnly = true; kbLabel();
 
-// ---- v92 view: fit width / fill height, pinch-zoom and pan; toolbar-aware layout that follows the iOS keyboard ----
+// ---------- view: fit / fill, pinch-zoom and pan; the screen owns the viewport (the keyboard pushes it up) ----------
 const wrap = $('wrap'), scr = $('screen'), cursorEl = $('cursor');
 const fbSize = () => ({ w: rfb?._fbWidth || 1440, h: rfb?._fbHeight || 900 });
 const canvasRect = () => rfb?._canvas?.getBoundingClientRect?.() ?? null;
 function layout() {
   const vv = window.visualViewport;
   const kbInset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
-  $('bar').style.bottom = `calc(8px + ${kbInset ? kbInset + 'px' : 'env(safe-area-inset-bottom)'})`;
-  const top = $('status').getBoundingClientRect().bottom + 6;
-  const barTop = $('bar').getBoundingClientRect().top;
-  // landscape: the screen gets the whole height; the status pill and the buttons float over it (semi-transparent)
-  const land = window.innerWidth > window.innerHeight * 1.15 && !kbInset;
-  document.body.classList.toggle('land', land);
-  document.documentElement.style.setProperty('--top', land ? '0px' : `${Math.round(top)}px`);
-  document.documentElement.style.setProperty('--bot', land ? '0px' : `${Math.max(0, Math.round(window.innerHeight - barTop + 6))}px`);
+  document.documentElement.style.setProperty('--kb', `${Math.round(kbInset)}px`);
+  placeOrb(orbPos, false);
   applyView();
 }
 function applyView(keep) {
@@ -200,22 +210,14 @@ function zoomBy(f, cx, cy) {
   applyView(keep);
 }
 function waitFb(n = 0) { if (rfb?._fbWidth || n > 40) { applyView(); return; } setTimeout(() => waitFb(n + 1), 250); }
-window.addEventListener('resize', () => { layout(); rotateHint(); });
+window.addEventListener('resize', layout);
 window.visualViewport?.addEventListener('resize', layout);
 window.visualViewport?.addEventListener('scroll', layout);
-try { tg?.onEvent?.('viewportChanged', layout); tg?.onEvent?.('safeAreaChanged', layout); tg?.onEvent?.('contentSafeAreaChanged', layout); } catch { /* old client */ }
-const fitLabel = () => { $('fitBtn').textContent = fit === 'fit' ? '⤢ Fill' : '⤡ Fit width'; };
-$('fitBtn').addEventListener('click', () => { haptic(); fit = fit === 'fit' ? 'fill' : 'fit'; pref.set('fit', fit); view.z = 1; view.x = view.y = 1e9; fitLabel(); applyView(); if (fit === 'fill') { const bw = wrap.clientWidth, fb = fbSize(), b = baseSize(fb.w, fb.h, bw, wrap.clientHeight, fit); view.x = (bw - b.w) / 2; applyView(); } });
-let hinted = false;
-function rotateHint() {
-  const portrait = window.innerHeight > window.innerWidth * 1.15;
-  if (!portrait) { $('hint').hidden = true; return; }
-  if (hinted || !sess) return;
-  hinted = true; $('hint').hidden = false; setTimeout(() => { $('hint').hidden = true; }, 5000);
-}
-$('hint').addEventListener('click', () => { $('hint').hidden = true; });
+try { tg?.onEvent?.('viewportChanged', layout); tg?.onEvent?.('safeAreaChanged', () => { applyTheme(); layout(); }); tg?.onEvent?.('contentSafeAreaChanged', () => { applyTheme(); layout(); }); tg?.onEvent?.('themeChanged', applyTheme); } catch { /* old client */ }
+function toggleFit() { fit = fit === 'fit' ? 'fill' : 'fit'; pref.set('fit', fit); view.z = 1; view.x = view.y = 1e9; applyView(); if (fit === 'fill') { const bw = wrap.clientWidth, fb = fbSize(), b = baseSize(fb.w, fb.h, bw, wrap.clientHeight, fit); view.x = (bw - b.w) / 2; applyView(); } fitLabel(); toast(fit === 'fill' ? 'Fill height (drag to pan)' : 'Fit width'); }
+const fitLabel = () => { const b = menuBtn('fit'); if (b) { b.textContent = fit === 'fit' ? '⤢' : '⤡'; b.title = fit === 'fit' ? 'Fill' : 'Fit width'; } };
 
-// ---- v92 pointer: direct touch (default) or trackpad cursor; gestures in touch.js ----
+// ---------- pointer: direct touch or trackpad cursor ----------
 function toEl(x, y) { const c = canvasRect(); return c ? { x: Math.max(0, Math.min(c.width - 1, x - c.left)), y: Math.max(0, Math.min(c.height - 1, y - c.top)) } : null; }
 function curClient() { const c = canvasRect(), fb = fbSize(); if (!c) return { x: 0, y: 0 }; return { x: c.left + cur.fx * c.width / fb.w, y: c.top + cur.fy * c.height / fb.h }; }
 function drawCursor() {
@@ -224,7 +226,7 @@ function drawCursor() {
   const p = curClient(), r = wrap.getBoundingClientRect();
   cursorEl.style.transform = `translate(${p.x - r.left - 3}px, ${p.y - r.top - 2}px)`;
 }
-function keepCursorInView() { // zoomed in: the view follows the cursor
+function keepCursorInView() {
   const p = curClient(), r = wrap.getBoundingClientRect(), m = 30;
   let dx = 0, dy = 0;
   if (p.x < r.left + m) dx = r.left + m - p.x; else if (p.x > r.right - m) dx = r.right - m - p.x;
@@ -247,59 +249,251 @@ const gestures = new Gestures({
   },
 });
 const pts = (e) => [...e.changedTouches].map((t) => ({ id: t.identifier, x: t.clientX, y: t.clientY }));
-// Our gestures own every touch on the screen (noVNC's own touch handling never sees them; mouse/trackpad still go to noVNC)
-wrap.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); gestures.start(pts(e)); }, { capture: true, passive: false });
-wrap.addEventListener('touchmove', (e) => { e.preventDefault(); e.stopPropagation(); gestures.move(pts(e)); }, { capture: true, passive: false });
+let swipe = null;
+wrap.addEventListener('touchstart', (e) => {
+  e.preventDefault(); e.stopPropagation();
+  if (e.touches.length === 3) { gestures.reset(); toggleMenu(); return; } // three-finger tap: the orb's menu
+  const t = e.touches[0];
+  if (e.touches.length === 1) { swipe = t.clientY < 36 ? { y: t.clientY } : null; dodge({ x: t.clientX, y: t.clientY }); wakeOrb(); }
+  if (menuOpen) closeMenu();
+  closeSheets();
+  gestures.start(pts(e));
+}, { capture: true, passive: false });
+wrap.addEventListener('touchmove', (e) => { e.preventDefault(); e.stopPropagation(); if (swipe && e.touches[0].clientY - swipe.y > 40) { swipe = null; chipShow(3000); } gestures.move(pts(e)); }, { capture: true, passive: false });
 wrap.addEventListener('touchend', (e) => { e.preventDefault(); e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
 wrap.addEventListener('touchcancel', (e) => { e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
-const ptrLabel = () => { $('ptrBtn').textContent = pointer === 'cursor' ? '🖱 Cursor' : '👆 Touch'; $('ptrBtn').classList.toggle('on', pointer === 'cursor'); $('ptrBtn').setAttribute('aria-pressed', String(pointer === 'cursor')); };
-$('ptrBtn').addEventListener('click', () => {
-  haptic(); pointer = pointer === 'cursor' ? 'touch' : 'cursor'; pref.set('pointer', pointer); gestures.setMode(pointer); ptrLabel();
+wrap.addEventListener('wheel', () => chipHide(), { passive: true });
+const chipHide = () => { if (!lastMinutes()) $('chip').classList.add('gone'); };
+function togglePointer() {
+  pointer = pointer === 'cursor' ? 'touch' : 'cursor'; pref.set('pointer', pointer); gestures.setMode(pointer); ptrLabel();
   if (rfb) rfb.showDotCursor = pointer !== 'cursor';
-  if (pointer === 'cursor') { const r = wrap.getBoundingClientRect(), c = canvasRect(), fb = fbSize(); if (c) { cur.fx = ((r.left + r.right) / 2 - c.left) * fb.w / c.width; cur.fy = ((r.top + r.bottom) / 2 - c.top) * fb.h / c.height; cur.fx = Math.max(0, Math.min(fb.w - 1, cur.fx)); cur.fy = Math.max(0, Math.min(fb.h - 1, cur.fy)); } }
-  drawCursor();
-});
-ptrLabel(); fitLabel();
-try { tg?.CloudStorage?.getItems?.(['alienus_pointer', 'alienus_fit'], (err, v) => { if (err || !v) return;
-  if (v.alienus_pointer && v.alienus_pointer !== pointer && pref.get('pointer', null) === null) { pointer = v.alienus_pointer === 'cursor' ? 'cursor' : 'touch'; gestures.setMode(pointer); ptrLabel(); drawCursor(); }
-  if (v.alienus_fit && v.alienus_fit !== fit && pref.get('fit', null) === null) { fit = v.alienus_fit === 'fill' ? 'fill' : 'fit'; fitLabel(); applyView(); } }); } catch { /* old client */ }
-$('modeBtn').addEventListener('click', () => setMode(mode === 'watch' ? 'control' : 'watch'));
-$('doneBtn').addEventListener('click', () => done());
+  if (pointer === 'cursor') { const r = wrap.getBoundingClientRect(), c = canvasRect(), fb = fbSize(); if (c) { cur.fx = Math.max(0, Math.min(fb.w - 1, ((r.left + r.right) / 2 - c.left) * fb.w / c.width)); cur.fy = Math.max(0, Math.min(fb.h - 1, ((r.top + r.bottom) / 2 - c.top) * fb.h / c.height)); } }
+  drawCursor(); toast(pointer === 'cursor' ? 'Cursor: drag moves the pointer, tap clicks' : 'Touch: tap where you want');
+}
+const ptrLabel = () => { const b = menuBtn('ptr'); if (b) { b.textContent = pointer === 'cursor' ? '🖱' : '👆'; b.classList.toggle('on', pointer === 'cursor'); } };
 
-async function start() {
-  if (tg) {
-    tg.ready(); tg.expand();
-    try { tg.requestFullscreen?.(); } catch { /* older clients: expand() is enough */ }
-    try { tg.disableVerticalSwipes?.(); } catch { /* older clients */ }
-    try { tg.enableClosingConfirmation?.(); } catch { /* older clients */ }
-    try { tg.setHeaderColor?.('#000000'); tg.setBackgroundColor?.('#000000'); } catch { /* older clients */ }
+// ---------- the orb ----------
+const orb = $('orb'), menu = $('menu');
+let orbPos = (() => { try { return JSON.parse(pref.get('orb', 'null')) ?? null; } catch { return null; } })();
+let idleT = null, menuOpen = false;
+const vpw = () => window.innerWidth, vph = () => window.innerHeight - (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--kb')) || 0);
+const orbOpts = () => ({ top: (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-top')) || 0) + 22 });
+function placeOrb(p, save = true) {
+  if (!p) p = { x: vpw() - 48, y: Math.round(vph() * 0.62) };
+  orbPos = snapOrb(p, vpw(), vph(), orbOpts());
+  orb.style.transform = `translate(${orbPos.x}px, ${orbPos.y}px)`;
+  if (save) pref.set('orb', JSON.stringify({ x: orbPos.x, y: orbPos.y }));
+  if (menuOpen) positionMenu();
+}
+function wakeOrb() { orb.classList.remove('idle'); orb.style.pointerEvents = ''; clearTimeout(idleT); idleT = setTimeout(() => { if (!menuOpen) { orb.classList.add('idle'); orb.style.pointerEvents = 'none'; } }, 3000); }
+function dodge(tap) { if (!orbPos || menuOpen) return; const d = orbDodge(orbPos, tap, vpw(), vph(), orbOpts()); if (d) placeOrb(d); }
+let drag = null;
+orb.addEventListener('pointerdown', (e) => { e.preventDefault(); orb.setPointerCapture?.(e.pointerId); drag = { sx: e.clientX, sy: e.clientY, ox: orbPos.x, oy: orbPos.y, moved: false }; wakeOrb(); });
+orb.addEventListener('pointermove', (e) => {
+  if (!drag) return; const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+  if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+  if (!drag.moved) { drag.moved = true; orb.classList.add('dragging'); if (menuOpen) closeMenu(); }
+  orb.style.transform = `translate(${drag.ox + dx}px, ${drag.oy + dy}px)`;
+});
+orb.addEventListener('pointerup', (e) => {
+  if (!drag) return; const d = drag; drag = null; orb.classList.remove('dragging');
+  if (d.moved) { placeOrb({ x: d.ox + e.clientX - d.sx, y: d.oy + e.clientY - d.sy }); haptic('light'); }
+  else toggleMenu();
+  wakeOrb();
+});
+orb.addEventListener('pointercancel', () => { drag = null; orb.classList.remove('dragging'); placeOrb(orbPos, false); });
+function positionMenu() {
+  const n = menu.querySelectorAll('button').length;
+  const p = menuPlacement(orbPos, vpw(), vph(), n);
+  menu.classList.toggle('vert', p.vert);
+  menu.style.left = `${p.x}px`; menu.style.top = `${p.y}px`;
+}
+function openMenu() { menuOpen = true; menu.hidden = false; orb.setAttribute('aria-expanded', 'true'); positionMenu(); wakeOrb(); haptic('medium'); }
+function closeMenu() { menuOpen = false; menu.hidden = true; orb.setAttribute('aria-expanded', 'false'); wakeOrb(); }
+function toggleMenu() { if (menuOpen) { closeMenu(); haptic('light'); } else openMenu(); }
+menu.addEventListener('pointerdown', (e) => e.preventDefault()); // focus stays put until the click decides (iOS keyboard)
+menu.addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b || b.disabled) return;
+  const a = b.dataset.act; haptic();
+  closeMenu(); // the row collapses after every action
+  if (a === 'kb') toggleKb();
+  else if (a === 'ptr') togglePointer();
+  else if (a === 'fit') toggleFit();
+  else if (a === 'nav') openNav();
+  else if (a === 'sess') openSessions();
+  else if (a === 'new') openLauncher();
+  else if (a === 'watch') setMode(mode === 'watch' ? 'control' : 'watch');
+  else if (a === 'done') done();
+});
+
+// ---------- address bar + tabs (the worker runs each command within ~1.5 s) ----------
+let navPoll = null;
+function closeSheets() { for (const id of ['navSheet', 'sessSheet']) $(id).hidden = true; clearInterval(navPoll); navPoll = null; }
+async function openNav() {
+  closeSheets(); $('navSheet').hidden = false; haptic('medium');
+  await refreshTabs(); navPoll = setInterval(refreshTabs, 2000);
+}
+async function refreshTabs() {
+  if (!sess) return;
+  let j; try { j = await post('screen-tabs', { task: sess.task }); } catch { return; }
+  const url = $('url'); if (document.activeElement !== url) url.value = /^about:/.test(j.url ?? '') ? '' : (j.url ?? '');
+  const box = $('tabs'); box.innerHTML = '';
+  for (const t of j.tabs ?? []) {
+    const d = document.createElement('div'); d.className = `tab${t.active ? ' on' : ''}`;
+    d.innerHTML = `<span>${esc(t.title || 'New tab')}</span><button type="button" aria-label="Close tab">×</button>`;
+    d.querySelector('span').addEventListener('click', () => nav({ op: 'switch', tab: t.i }, false));
+    d.querySelector('button').addEventListener('click', () => nav({ op: 'close', tab: t.i }, false));
+    box.appendChild(d);
   }
-  if (!tg?.initData && !ticket) { show('Open this from the Take over button in your Alienus chat.'); return; }
-  // v92: the button can arrive before the browser is up: keep asking while Alienus says it is booting (about a minute),
-  // and ride out a brief network blip. Gives up after 4 minutes with a plain message.
+  const add = document.createElement('button'); add.type = 'button'; add.className = 'tab add'; add.textContent = '＋'; add.addEventListener('click', () => nav({ op: 'newtab' }, false)); box.appendChild(add);
+}
+async function nav(cmd, collapse = true) {
+  if (!sess) return;
+  try { await post('screen-nav', { task: sess.task, ...cmd }); haptic(); } catch (e) { toast(e.message); return; }
+  if (collapse) { $('url').blur(); closeSheets(); } else setTimeout(refreshTabs, 1600);
+}
+$('navForm').addEventListener('submit', (e) => { e.preventDefault(); const v = $('url').value.trim(); if (v) nav({ op: 'goto', url: v }); });
+for (const b of document.querySelectorAll('[data-nav]')) b.addEventListener('click', () => nav({ op: b.dataset.nav }, false));
+
+// ---------- sessions: every running desktop, tap to jump, close one or all ----------
+const sessTile = (s, onOpen, onClose) => {
+  const d = document.createElement('div'); d.className = `sess${sess?.task === s.id ? ' on' : ''}`;
+  const sub = s.state === 'open' ? esc(s.title || s.url || 'Home') : s.state === 'booting' ? 'starting…' : esc(s.state);
+  d.innerHTML = `${s.thumb ? `<img alt="" src="data:image/jpeg;base64,${s.thumb}">` : '<div class="ph">no picture yet</div>'}<div class="cap"><b>${esc(s.label)}</b>${sub}${s.ip ? ` · ${esc(s.ip)}` : ''}</div><button class="x" type="button" aria-label="Close">×</button>`;
+  d.addEventListener('click', (e) => { if (e.target.closest('.x')) return; onOpen(s); });
+  d.querySelector('.x').addEventListener('click', () => onClose(s));
+  return d;
+};
+async function openSessions() {
+  closeSheets(); $('sessSheet').hidden = false; haptic('medium');
+  let j; try { j = await post('desk-home', {}); } catch (e) { toast(e.message); return; }
+  renderSessions(j);
+}
+function renderSessions(j) {
+  const list = $('sessList'); list.innerHTML = '';
+  $('sessCount').textContent = `${j.sessions.length}/${j.limits.pool}`;
+  for (const s of j.sessions) list.appendChild(sessTile(s, (x) => { closeSheets(); switchTo(x.id); }, async (x) => { await post('desk-close', { task: x.id }).catch(() => {}); haptic('warning'); if (x.id === sess?.task) { closing = true; show('Closed. Open another from the sessions list or the launcher.'); try { rfb?.disconnect(); } catch { /* gone */ } } openSessions(); }));
+}
+$('sessNew').addEventListener('click', () => { closeSheets(); openLauncher(); });
+$('sessCloseAll').addEventListener('click', async () => {
+  const ok = await confirmNative('Close every running browser?'); if (!ok) return;
+  await post('desk-close', { all: true }).catch(() => {}); haptic('warning'); closing = true; try { rfb?.disconnect(); } catch { /* gone */ }
+  closeSheets(); openLauncher();
+});
+const confirmNative = (text) => new Promise((res) => { try { if (tg?.showConfirm && tg.isVersionAtLeast?.('6.2')) return tg.showConfirm(text, (ok) => res(!!ok)); } catch { /* old */ } res(window.confirm(text)); });
+async function switchTo(id) {
+  if (id === sess?.task && rfb) return;
+  switching = true; closing = false;
+  try { rfb?.disconnect(); } catch { /* gone */ } rfb = null;
+  sess = null; $('orb').hidden = true;
+  await openScreen(id);
+}
+
+// ---------- launcher: browser x server x profile x start page ----------
+const pick = { engine: 'chrome', exit: 'actions-direct', profile: 'personal' };
+const ago = (t) => { if (!t) return 'never checked'; const m = Math.round((Date.now() - Date.parse(t)) / 60000); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+const exitName = (id) => ({ 'actions-direct': 'Actions direct', 'actions-warp': 'WARP', 'actions-tor': 'Tor' }[id] ?? id);
+async function openLauncher() {
+  closeSheets(); if (menuOpen) closeMenu();
+  $('launcher').hidden = false; $('orb').hidden = true; headerButtons();
+  let j; try { j = await post('desk-home', {}); } catch (e) { show(`Can't open the launcher: ${e.message}`); return; }
+  Object.assign(pick, { engine: j.default.engine, exit: j.default.exit, profile: j.default.profile?.startsWith('site:') ? 'site' : j.default.profile });
+  if (j.default.profile?.startsWith('site:')) { $('profSite').value = j.default.profile.slice(5); }
+  if (!$('startUrl').value) $('startUrl').value = params.get('start') || j.default.start || '';
+  $('defLine').textContent = `Default: ${j.engines.find((e) => e.id === j.default.engine)?.label ?? j.default.engine} · ${exitName(j.default.exit)} · ${j.default.profile === 'fresh' ? 'fresh' : j.default.profile?.startsWith('site:') ? j.default.profile.slice(5) : 'my'} profile`;
+  $('limits').textContent = j.limits.text;
+  const eng = $('engines'); eng.innerHTML = '';
+  for (const e of j.engines) { const b = document.createElement('button'); b.type = 'button'; b.textContent = e.label; b.title = e.note; b.dataset.id = e.id; b.className = pick.engine === e.id ? 'on' : ''; b.addEventListener('click', () => { pick.engine = e.id; for (const x of eng.children) x.classList.toggle('on', x.dataset.id === e.id); haptic(); }); eng.appendChild(b); }
+  const ex = $('exits'); ex.innerHTML = '';
+  for (const e of j.exits) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = `exit${pick.exit === e.id ? ' on' : ''}`; b.dataset.id = e.id;
+    b.innerHTML = `<span class="dot ${e.health === 'ok' ? 'ok' : e.health === 'down' ? 'down' : ''}"></span><span class="t"><b>${esc(exitName(e.id))}</b><span>${e.health ? esc(e.health === 'ok' ? 'healthy' : 'down') : 'not checked'}${e.last_ip ? ` · ${esc(e.last_ip)}` : ''} · ${ago(e.health_at ?? e.last_seen)}${e.login ? '' : ' · reads only for my tasks'}</span></span>`;
+    b.addEventListener('click', () => { pick.exit = e.id; for (const x of ex.children) x.classList.toggle('on', x.dataset.id === e.id); haptic(); });
+    ex.appendChild(b);
+  }
+  for (const b of $('profiles').children) b.classList.toggle('on', b.dataset.profile === pick.profile);
+  $('profSite').hidden = pick.profile !== 'site';
+  const run = $('runList'); run.innerHTML = ''; $('running').hidden = !j.sessions.length;
+  for (const s of j.sessions) run.appendChild(sessTile(s, (x) => { $('launcher').hidden = true; switchTo(x.id); }, async (x) => { await post('desk-close', { task: x.id }).catch(() => {}); openLauncher(); }));
+}
+for (const b of $('profiles').children) b.addEventListener('click', () => { pick.profile = b.dataset.profile; for (const x of $('profiles').children) x.classList.toggle('on', x === b); $('profSite').hidden = pick.profile !== 'site'; $('profHint').textContent = pick.profile === 'fresh' ? 'Incognito: nothing loaded, nothing kept when it closes.' : pick.profile === 'site' ? 'Only that site\'s saved sign-in; what you do is kept for that site.' : 'Signs in once, stays signed in for my tasks on those sites. Banks and payment sites: I ask you before reusing them.'; haptic(); });
+$('runCloseAll').addEventListener('click', async () => { if (!(await confirmNative('Close every running browser?'))) return; await post('desk-close', { all: true }).catch(() => {}); openLauncher(); });
+async function launch(quick) {
+  const btn = quick ? $('quickBtn') : $('launchBtn'); btn.disabled = true; haptic('medium');
+  const profile = pick.profile === 'site' ? `site:${$('profSite').value.trim().toLowerCase()}` : pick.profile;
+  try {
+    const j = await post('desk-launch', quick ? { quick: true, start: $('startUrl').value.trim() || params.get('start') || '' } : { engine: pick.engine, exit: pick.exit, profile, start: $('startUrl').value.trim(), remember: $('remember').checked });
+    $('launcher').hidden = true; haptic('success'); toast(`Starting ${j.label}`, 3000);
+    await switchTo(j.task);
+  } catch (e) { haptic('error'); toast(e.message, 4000); } finally { btn.disabled = false; }
+}
+$('launchBtn').addEventListener('click', () => launch(false));
+$('quickBtn').addEventListener('click', () => launch(true));
+
+// ---------- Telegram's native header: Back = hand back (or leave a sheet/launcher), Settings = options ----------
+function headerButtons() {
+  try {
+    if (tg?.BackButton && tg.isVersionAtLeast?.('6.1')) { tg.BackButton.show(); }
+    if (tg?.SettingsButton && tg.isVersionAtLeast?.('7.0')) { tg.SettingsButton.show(); }
+  } catch { /* old client */ }
+}
+function onBack() {
+  if (!$('launcher').hidden) { if (sess && rfb) { $('launcher').hidden = true; $('orb').hidden = false; } else try { tg?.close(); } catch { /* */ } return; }
+  if (!$('navSheet').hidden || !$('sessSheet').hidden) { closeSheets(); return; }
+  if (menuOpen) { closeMenu(); return; }
+  done();
+}
+function onSettings() {
+  if (!$('launcher').hidden) return;
+  try {
+    if (tg?.showPopup && tg.isVersionAtLeast?.('6.2')) {
+      return tg.showPopup({ title: 'Alienus desktop', message: chipText(), buttons: [{ id: 'done', type: 'default', text: 'Done, hand back' }, { id: 'watch', type: 'default', text: mode === 'watch' ? 'Take control' : 'Watch only' }, { id: 'close', type: 'destructive', text: 'Close browser' }] }, (id) => {
+        if (id === 'done') done(); else if (id === 'watch') setMode(mode === 'watch' ? 'control' : 'watch'); else if (id === 'close') done('skip');
+      });
+    }
+  } catch { /* old client */ }
+  toggleMenu();
+}
+try { tg?.BackButton?.onClick?.(onBack); tg?.SettingsButton?.onClick?.(onSettings); tg?.onEvent?.('settingsButtonClicked', onSettings); } catch { /* old client */ }
+
+// ---------- open one screen (the browser may still be booting) ----------
+async function openScreen(task) {
   const t0 = Date.now();
+  show('Starting the browser…');
   for (let i = 0; ; i++) {
     try {
-      sess = await post('screen-auth', { task: params.get('task') || '' });
+      sess = await post('screen-auth', { task: task || '' });
       if (!sess?.booting) break;
-      status('Starting the browser…'); show(`Alienus is starting the browser${i > 3 ? ' (cloud machines take about a minute)' : ''}. This connects by itself.`);
+      show(`Alienus is starting the browser${i > 3 ? ' (cloud machines take about a minute)' : ''}. This connects by itself.`);
       await new Promise((r) => setTimeout(r, Math.min(Number(sess.retry_ms) || 3000, 8000)));
     } catch (e) {
       const transient = /failed to fetch|network|load failed|error 5\d\d/i.test(String(e.message));
-      if (!transient || Date.now() - t0 > 240000) { haptic('error'); show(`Can't open the screen: ${e.message}`); return; }
+      if (!transient || Date.now() - t0 > 240000) { haptic('error'); sess = null; show(`Can't open the screen: ${e.message}`); return; }
       await new Promise((r) => setTimeout(r, 3000));
     }
-    if (Date.now() - t0 > 240000) { haptic('error'); show('The browser did not come up in 4 minutes. Close this and tap Take over again, or send /screen.'); return; }
+    if (Date.now() - t0 > 240000) { haptic('error'); sess = null; show('The browser did not come up in 4 minutes. Close this and try again.'); return; }
   }
-  show('');
   sess.expires = Date.parse(sess.expires_at);
   mode = sess.mode === 'watch' ? 'watch' : 'control';
-  // Telegram's own buttons where the client has them; the on-page bar otherwise
-  let nativeMain = false, nativeSecond = false;
-  try { if (tg?.MainButton && tg.isVersionAtLeast?.('6.0')) { tg.MainButton.setParams({ text: 'Done, hand back', is_visible: true, is_active: true }); tg.MainButton.onClick(() => done()); nativeMain = true; } } catch { /* old client */ }
-  try { if (tg?.SecondaryButton && tg.isVersionAtLeast?.('7.10')) { tg.SecondaryButton.setParams({ text: mode === 'watch' ? '🖐 Take control' : '👁 Watch only', is_visible: true, position: 'left' }); tg.SecondaryButton.onClick(() => setMode(mode === 'watch' ? 'control' : 'watch')); nativeSecond = true; } } catch { /* old client */ }
-  $('doneBtn').hidden = nativeMain; $('modeBtn').hidden = nativeSecond; labelMode();
-  layout(); rotateHint();
+  closing = false;
+  $('orb').hidden = false; placeOrb(orbPos, false); wakeOrb();
+  headerButtons(); labelMode(); ptrLabel(); fitLabel();
+  layout(); tick(); haptic('medium');
   connect();
+}
+async function start() {
+  if (tg) {
+    tg.ready(); tg.expand();
+    try { tg.disableVerticalSwipes?.(); } catch { /* older clients */ }
+    try { tg.enableClosingConfirmation?.(); } catch { /* older clients */ }
+    try { tg.setHeaderColor?.('bg_color'); tg.setBackgroundColor?.('#000000'); } catch { /* older clients */ }
+  }
+  applyTheme();
+  if (!tg?.initData && !ticket) { show('Open this from your Alienus chat (/screen).'); return; }
+  placeOrb(orbPos, false);
+  const task = params.get('task');
+  if (params.get('quick')) { show(''); $('launcher').hidden = false; await openLauncher(); return launch(true); }
+  if (!task || params.get('launch')) { show(''); return openLauncher(); }
+  await openScreen(task);
 }
 start();

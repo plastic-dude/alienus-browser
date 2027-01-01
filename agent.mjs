@@ -400,7 +400,7 @@ async function takeover(why, mode = 'control', o = {}) {
         migrating = true;
         const st = await ctx.storageState().catch(() => null);
         const tl = await tabList().catch(() => []);
-        const m = await call('desk_migrate', { storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null, tabs: tl.map((t) => ({ url: t.url, active: t.active })) });
+        const m = await call('desk_migrate', { storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null, tabs: tl.map((t) => ({ url: t.url, active: t.active })), active: tl.findIndex((t) => t.active) });
         if (m?.error) { migrating = false; migAt += 10 * 60_000; log('migrate', m.error); } // try again in 10 min (still well inside the limit)
       }
       if (!cfg.desktop && !tk.state.everConnected && now - started > waitOpen) { outcome = 'unopened'; break; }
@@ -413,7 +413,7 @@ async function takeover(why, mode = 'control', o = {}) {
   const after = await captchaNow();
   const st = await ctx.storageState().catch(() => null);
   const endTabs = cfg.desktop ? (await tabList().catch(() => [])).map((t) => ({ url: t.url, active: t.active })) : undefined;
-  const res = await call('takeover_end', { outcome, minutes: Math.round((Date.now() - started) / 60000), url: page.url(), site: siteOfUrl(page.url()), captcha_before: before, captcha_after: after, used: tk.state.everConnected, tabs: endTabs,
+  const res = await call('takeover_end', { outcome, minutes: Math.round((Date.now() - started) / 60000), url: page.url(), site: siteOfUrl(page.url()), captcha_before: before, captcha_after: after, used: tk.state.everConnected, tabs: endTabs, active: endTabs ? endTabs.findIndex((t) => t.active) : undefined,
     storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null });
   if (before && !after && tk.state.everConnected) record(LEDGER, challengeKey(siteOfUrl(page.url()), before), 'human', true);
   return { outcome, used: tk.state.everConnected, before, after, resume: res?.resume ?? null, minutes: (Date.now() - started) / 60000 };

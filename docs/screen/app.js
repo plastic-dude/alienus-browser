@@ -32,7 +32,7 @@ const auth = () => ({ initData: tg?.initData || '', ticket: ticket || '' });
 async function post(route, body) {
   const r = await fetch(`${API}?route=${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...auth(), ...body }) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok && r.status !== 202) throw new Error(j.error || `error ${r.status}`);
+  if (!r.ok && r.status !== 202) { if (j.moved_to) return j; throw new Error(j.error || `error ${r.status}`); }
   return j;
 }
 // Telegram theme -> our glass
@@ -54,30 +54,53 @@ function connect() {
   rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
   rfb.addEventListener('connect', () => { switching = false; show(''); chipShow(3000); layout(); waitFb(); });
-  rfb.addEventListener('disconnect', (e) => { if (closing || switching) return; show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…'); if (!e.detail?.clean) setTimeout(() => { if (!closing && Date.now() < sess.expires) connect(); }, 2500); });
+  rfb.addEventListener('disconnect', async (e) => {
+    if (closing || switching) return;
+    if (await followMove()) return; // v99: the desktop moved to a fresh machine
+    show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…');
+    if (!e.detail?.clean && reconnects++ < 20) setTimeout(() => { if (!closing && sess) connect(); }, Math.min(15000, 2500 * reconnects));
+  });
   rfb.addEventListener('securityfailure', () => { show('This screen link is no longer valid.'); });
 }
-// ---------- the 18px status chip ----------
-let chipT = null, tickT = null;
-function chipText() {
-  const left = Math.max(0, (sess?.expires ?? 0) - Date.now());
-  const m = Math.floor(left / 60000), s = Math.floor((left % 60000) / 1000);
-  return `${mode === 'watch' ? '👁 Watching' : '🖐 You have control'} · ${m}:${String(s).padStart(2, '0')}`;
-}
+// ---------- the 18px chip: time on Alienus Computer, counting UP (v99: no countdown, no limit) ----------
+let chipT = null, tickT = null, reconnects = 0, lastInput = Date.now(), pingT = null;
+export const fmtElapsed = (ms) => { const m = Math.max(0, Math.floor((Number(ms) || 0) / 60000)); return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`; };
+const sessStart = () => sess?.started || Date.now();
+function chipText() { return `${mode === 'watch' ? '👁' : '🖐'} ${fmtElapsed(Date.now() - sessStart())} on Alienus Computer`; }
 function chipShow(ms = 3000) {
   if (!sess) return;
-  const el = $('chip'); el.hidden = false; el.classList.remove('gone'); el.textContent = chipText();
-  clearTimeout(chipT); if (ms) chipT = setTimeout(() => { if (!lastMinutes()) el.classList.add('gone'); }, ms);
+  const el = $('chip'); el.hidden = false; el.classList.remove('gone', 'warn'); el.textContent = chipText();
+  clearTimeout(chipT); if (ms) chipT = setTimeout(() => el.classList.add('gone'), ms);
 }
-const lastMinutes = () => sess && sess.expires - Date.now() < 120_000;
 function tick() {
   clearTimeout(tickT);
   if (!sess) return;
-  const el = $('chip'); el.textContent = chipText(); el.classList.toggle('warn', lastMinutes());
-  if (lastMinutes() && el.classList.contains('gone')) { el.classList.remove('gone'); haptic('warning'); }
-  if (Date.now() >= sess.expires) { closing = true; show('Time is up. Alienus has the browser back.'); try { rfb?.disconnect(); } catch { /* gone */ } return; }
-  if (!closing) tickT = setTimeout(tick, 1000);
+  $('chip').textContent = chipText();
+  if (!closing) tickT = setTimeout(tick, 5000);
 }
+// v99: tell Alienus the Mini App is open and when he last touched it (the desktop only idles out with both quiet 30 min),
+// and follow the desktop when it moves to a fresh machine before GitHub's 6 h limit.
+const noteInput = () => { lastInput = Date.now(); };
+for (const ev of ['touchstart', 'pointerdown', 'keydown', 'wheel']) document.addEventListener(ev, noteInput, { capture: true, passive: true });
+async function ping() {
+  clearTimeout(pingT);
+  if (!sess || closing) return;
+  try { const j = await post('screen-ping', { task: sess.task, input_at: lastInput }); if (j.moved_to) return void moveTo(j.moved_to); }
+  catch { /* the disconnect handler and the next ping cover it */ }
+  pingT = setTimeout(ping, document.hidden ? 60000 : 20000);
+}
+async function followMove() {
+  if (!sess) return false;
+  try { const j = await post('screen-ping', { task: sess.task }); if (j.moved_to) { moveTo(j.moved_to); return true; } } catch (e) { /* 404 carries moved_to too */ }
+  return false;
+}
+async function moveTo(id) {
+  if (!id || id === sess?.task) return;
+  const keepMode = mode; show(''); toast('Moving your desktop to a fresh machine… same tabs, a few seconds', 4000);
+  await switchTo(id);
+  if (keepMode === 'watch' && mode !== 'watch') setMode('watch');
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && sess) ping(); });
 async function done(action = 'done') {
   if (closing || !sess) return;
   closing = true; haptic('success');
@@ -124,6 +147,11 @@ kb.addEventListener('input', () => { const v = kb.value; if (v.startsWith(SENTIN
 const sink = $('kbSink');
 let wantKb = false, guardUntil = 0, vvBase = 0, vvW = 0, reHid = 0;
 const kbOpen = () => document.activeElement === kb;
+// v99 (David's iPhone, 2027-01-01: the launcher's Start page field lost the keyboard after "q/"): every keyboard guard
+// below is scoped to the hidden remote-keyboard input, and only while the remote screen is what he is looking at.
+// Real inputs (launcher, address bar, site field, the vault and code forms) are never blurred, re-hidden or intercepted.
+const screenActive = () => !!(sess && rfb) && $('launcher').hidden && $('navSheet').hidden && $('sessSheet').hidden;
+const realInput = (el) => !!el && el !== kb && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? '') || el.isContentEditable) && !el.closest?.('#screen');
 function vvShrink() { // how much shorter the visible area is than the tallest we've seen at this width
   const vv = window.visualViewport; if (!vv) return 0;
   if (Math.abs(vv.width - vvW) > 40) { vvW = vv.width; vvBase = 0; } // rotated: learn the full height again
@@ -138,9 +166,9 @@ function hideKb() {
   wantKb = false; guardUntil = Date.now() + 1500;
   tgHideKb();                                                   // 1. Telegram's native call (iOS/Android clients 9.1+)
   kb.readOnly = true; kb.blur();                                // 2a. a read-only field can't hold the keyboard
-  try { document.activeElement?.blur?.(); } catch { /* none */ } // 2b. whatever else has focus
+  try { const a = document.activeElement; if (a && !realInput(a) && a.closest?.('#screen, #wrap')) a.blur?.(); } catch { /* none */ } // 2b. noVNC's own focus only, never a real input
   try { rfb?.blur(); } catch { /* not connected */ }            //     noVNC's canvas (it has no text input of its own)
-  try { sink.focus({ preventScroll: true }); } catch { /* old engine */ } // 2c. focus parks on a non-input element
+  try { if (!realInput(document.activeElement)) sink.focus({ preventScroll: true }); } catch { /* old engine */ } // 2c. focus parks on a non-input element
   kb.style.display = 'none';                                    // 2d. a removed field drops the keyboard on iOS
   requestAnimationFrame(() => setTimeout(() => { kb.style.display = ''; kbLabel(); }, 60));
   kbLabel(); setTimeout(kbLabel, 350); setTimeout(kbLabel, 800);
@@ -155,16 +183,15 @@ function showKb() {
 // nothing may take the keyboard back unless David asked for it: not iOS re-focusing the field, not the canvas, not noVNC
 document.addEventListener('focusin', (e) => {
   const t = e.target;
-  if (wantKb && t === kb) return;
-  if (t?.closest?.('.sheet, #launcher')) return; // v95: the address bar and the launcher are real inputs
-  if (t === kb || /^(INPUT|TEXTAREA|SELECT)$/.test(t?.tagName ?? '') || t?.isContentEditable || (Date.now() < guardUntil && t !== sink)) {
-    try { t.blur?.(); } catch { /* gone */ } kb.readOnly = true; if (Date.now() < guardUntil) tgHideKb(); kbLabel();
-  }
+  if (realInput(t) || t?.closest?.('.sheet, #launcher, #menu')) return; // real inputs and sheets: never touched
+  if (t === kb) { if (wantKb && screenActive()) return; try { kb.blur(); } catch { /* gone */ } kb.readOnly = true; kbLabel(); return; }
+  if (screenActive() && Date.now() < guardUntil && t !== sink && t?.closest?.('#screen, #wrap')) { try { t.blur?.(); } catch { /* gone */ } tgHideKb(); kbLabel(); }
 }, true);
 kb.addEventListener('focus', kbLabel); kb.addEventListener('blur', () => setTimeout(kbLabel, 0));
 const toggleKb = () => { haptic(); if (kbShown() || kbOpen() || wantKb) hideKb(); else showKb(); };
 // the real keyboard drives the button; if iOS re-opens it when nobody asked, put it away again (at most twice in a row)
 function kbSync() {
+  if (!screenActive() || realInput(document.activeElement)) { if (!kbOpen()) wantKb = false; reHid = 0; kbLabel(); return; } // v99: never re-hide outside the screen view
   const shown = kbShown();
   if (shown && !wantKb && !kbOpen() && reHid < 2) { reHid++; hideKb(); return; }
   if (!shown && !wantKb) reHid = 0;
@@ -174,7 +201,7 @@ function kbSync() {
 window.visualViewport?.addEventListener('resize', kbSync);
 try { tg?.onEvent?.('viewportChanged', kbSync); } catch { /* old client */ }
 document.addEventListener('touchstart', (e) => {
-  if (!(kbShown() || kbOpen()) || e.target.closest?.('#menu, #orb, .sheet')) return;
+  if (!screenActive() || !kbOpen() || realInput(e.target) || e.target.closest?.('#menu, #orb, .sheet, #launcher')) return; // v99: only the remote keyboard
   const t = e.touches[0], c = canvasRect();
   const onScreen = c && t.clientX >= c.left && t.clientX <= c.right && t.clientY >= c.top && t.clientY <= c.bottom && e.target.closest?.('#wrap');
   if (!onScreen) { e.preventDefault(); e.stopPropagation(); hideKb(); }
@@ -263,7 +290,7 @@ wrap.addEventListener('touchmove', (e) => { e.preventDefault(); e.stopPropagatio
 wrap.addEventListener('touchend', (e) => { e.preventDefault(); e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
 wrap.addEventListener('touchcancel', (e) => { e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
 wrap.addEventListener('wheel', () => chipHide(), { passive: true });
-const chipHide = () => { if (!lastMinutes()) $('chip').classList.add('gone'); };
+const chipHide = () => { $('chip').classList.add('gone'); };
 function togglePointer() {
   pointer = pointer === 'cursor' ? 'touch' : 'cursor'; pref.set('pointer', pointer); gestures.setMode(pointer); ptrLabel();
   if (rfb) rfb.showDotCursor = pointer !== 'cursor';
@@ -298,7 +325,7 @@ orb.addEventListener('pointermove', (e) => {
 orb.addEventListener('pointerup', (e) => {
   if (!drag) return; const d = drag; drag = null; orb.classList.remove('dragging');
   if (d.moved) { placeOrb({ x: d.ox + e.clientX - d.sx, y: d.oy + e.clientY - d.sy }); haptic('light'); }
-  else toggleMenu();
+  else { toggleMenu(); chipShow(3000); } // v99: a tap on the orb shows the time chip
   wakeOrb();
 });
 orb.addEventListener('pointercancel', () => { drag = null; orb.classList.remove('dragging'); placeOrb(orbPos, false); });
@@ -359,7 +386,7 @@ for (const b of document.querySelectorAll('[data-nav]')) b.addEventListener('cli
 const sessTile = (s, onOpen, onClose) => {
   const d = document.createElement('div'); d.className = `sess${sess?.task === s.id ? ' on' : ''}`;
   const sub = s.state === 'open' ? esc(s.title || s.url || 'Home') : s.state === 'booting' ? 'starting…' : esc(s.state);
-  d.innerHTML = `${s.thumb ? `<img alt="" src="data:image/jpeg;base64,${s.thumb}">` : '<div class="ph">no picture yet</div>'}<div class="cap"><b>${esc(s.label)}</b>${sub}${s.ip ? ` · ${esc(s.ip)}` : ''}</div><button class="x" type="button" aria-label="Close">×</button>`;
+  d.innerHTML = `${s.thumb ? `<img alt="" src="data:image/jpeg;base64,${s.thumb}">` : '<div class="ph">no picture yet</div>'}<div class="cap"><b>${esc(s.label)}</b>${sub}${s.ip ? ` · ${esc(s.ip)}` : ''}${s.started_at ? ` · ⏱ ${fmtElapsed(Date.now() - Date.parse(s.started_at))}` : ''}</div><button class="x" type="button" aria-label="Close">×</button>`;
   d.addEventListener('click', (e) => { if (e.target.closest('.x')) return; onOpen(s); });
   d.querySelector('.x').addEventListener('click', () => onClose(s));
   return d;
@@ -385,7 +412,7 @@ async function switchTo(id) {
   if (id === sess?.task && rfb) return;
   switching = true; closing = false;
   try { rfb?.disconnect(); } catch { /* gone */ } rfb = null;
-  sess = null; $('orb').hidden = true;
+  sess = null; clearTimeout(pingT); $('orb').hidden = true;
   await openScreen(id);
 }
 
@@ -401,7 +428,7 @@ async function openLauncher() {
   if (j.default.profile?.startsWith('site:')) { $('profSite').value = j.default.profile.slice(5); }
   if (!$('startUrl').value) $('startUrl').value = params.get('start') || j.default.start || '';
   $('defLine').textContent = `Default: ${j.engines.find((e) => e.id === j.default.engine)?.label ?? j.default.engine} · ${exitName(j.default.exit)} · ${j.default.profile === 'fresh' ? 'fresh' : j.default.profile?.startsWith('site:') ? j.default.profile.slice(5) : 'my'} profile`;
-  $('limits').textContent = j.limits.text;
+  $('limits').textContent = /lasts \d+ min|killed at|\d+ min\b/i.test(j.limits.text ?? '') ? `Up to ${j.limits.pool} browsers at once. Each one is its own cloud machine (about a minute to start).` : (j.limits.text ?? ''); // v99: no time limits shown
   const eng = $('engines'); eng.innerHTML = '';
   for (const e of j.engines) { const b = document.createElement('button'); b.type = 'button'; b.textContent = e.label; b.title = e.note; b.dataset.id = e.id; b.className = pick.engine === e.id ? 'on' : ''; b.addEventListener('click', () => { pick.engine = e.id; for (const x of eng.children) x.classList.toggle('on', x.dataset.id === e.id); haptic(); }); eng.appendChild(b); }
   const ex = $('exits'); ex.innerHTML = '';
@@ -413,6 +440,8 @@ async function openLauncher() {
   }
   for (const b of $('profiles').children) b.classList.toggle('on', b.dataset.profile === pick.profile);
   $('profSite').hidden = pick.profile !== 'site';
+  $('resumeBox').hidden = !j.resume || j.sessions.length > 0; // v99: the desktop that closed itself after 30 idle minutes
+  if (j.resume) $('resumeHint').textContent = `${j.resume.tabs} tab${j.resume.tabs === 1 ? '' : 's'}${j.resume.first ? ` · ${j.resume.first.replace(/^https?:\/\//, '').slice(0, 40)}` : ''} · saved ${ago(j.resume.at)}`;
   const run = $('runList'); run.innerHTML = ''; $('running').hidden = !j.sessions.length;
   for (const s of j.sessions) run.appendChild(sessTile(s, (x) => { $('launcher').hidden = true; switchTo(x.id); }, async (x) => { await post('desk-close', { task: x.id }).catch(() => {}); openLauncher(); }));
 }
@@ -428,6 +457,11 @@ async function launch(quick) {
   } catch (e) { haptic('error'); toast(e.message, 4000); } finally { btn.disabled = false; }
 }
 $('launchBtn').addEventListener('click', () => launch(false));
+$('resumeBtn').addEventListener('click', async () => {
+  const btn = $('resumeBtn'); btn.disabled = true; haptic('medium');
+  try { const j = await post('desk-launch', { resume: true }); $('launcher').hidden = true; toast(`Resuming ${j.label}`, 3000); await switchTo(j.task); }
+  catch (e) { haptic('error'); toast(e.message, 4000); } finally { btn.disabled = false; }
+});
 $('quickBtn').addEventListener('click', () => launch(true));
 
 // ---------- Telegram's native header: Back = hand back (or leave a sheet/launcher), Settings = options ----------
@@ -473,12 +507,12 @@ async function openScreen(task) {
     }
     if (Date.now() - t0 > 240000) { haptic('error'); sess = null; show('The browser did not come up in 4 minutes. Close this and try again.'); return; }
   }
-  sess.expires = Date.parse(sess.expires_at);
+  sess.started = Date.parse(sess.started_at || '') || Date.now(); reconnects = 0;
   mode = sess.mode === 'watch' ? 'watch' : 'control';
   closing = false;
   $('orb').hidden = false; placeOrb(orbPos, false); wakeOrb();
   headerButtons(); labelMode(); ptrLabel(); fitLabel();
-  layout(); tick(); haptic('medium');
+  layout(); tick(); chipShow(3000); haptic('medium'); ping();
   // v95: say honestly when the pick couldn't be honoured (a browser that didn't start, a server that didn't come up)
   const r = sess.ran, a = r?.asked;
   if (r?.engine_error) toast(r.engine_error, 6000);

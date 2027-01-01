@@ -8,8 +8,9 @@ permissions: { contents: read }
 jobs:
   run:
     runs-on: ubuntu-latest
-    # a task runs up to ~45 min, plus at most one 30-min live takeover (the worker caps both); the VM is killed at 90
-    timeout-minutes: 90
+    # v99: GitHub's hosted-runner maximum (6 h per job). A task still stops itself at ~45 min of work; David's desktop stays
+    # open while he uses it and moves itself to a fresh runner at ~5 h 20 min (same profile, tabs, URLs).
+    timeout-minutes: 360
     container: mcr.microsoft.com/playwright:v1.66.1-noble
     steps:
       - uses: actions/checkout@v4

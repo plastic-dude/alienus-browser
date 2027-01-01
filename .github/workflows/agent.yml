@@ -14,7 +14,11 @@ jobs:
     # open while he uses it and moves itself to a fresh runner at ~5 h 20 min (same profile, tabs, URLs).
     timeout-minutes: 360
     # The Playwright image already contains Chromium, Firefox and WebKit (nothing is downloaded per job for them).
-    container: mcr.microsoft.com/playwright:v1.66.1-noble
+    # v107: CAP_SYS_ADMIN lets Chrome's own sandbox start (Chrome runs as the image's pwuser, not root), so no --no-sandbox
+    # and no "unsupported command-line flag" warning bar.
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --cap-add=SYS_ADMIN
     steps:
       - uses: actions/checkout@v4
       # v102 boot weight: node_modules, Google Chrome and the screen tools come from the cache instead of being installed
@@ -27,25 +31,34 @@ jobs:
             node_modules
             /opt/google/chrome
             /opt/alienus-tools
-          key: boot-v2-${{ hashFiles('package-lock.json') }}-chrome-2027w01
-          restore-keys: boot-v2-${{ hashFiles('package-lock.json') }}-
+          # v107: boot-v3 adds the TigerVNC screen server (.debs in /opt/alienus-tools/debs)
+          key: boot-v3-${{ hashFiles('package-lock.json') }}-chrome-2027w01
+          restore-keys: boot-v3-${{ hashFiles('package-lock.json') }}-
       - name: run
         env: { BROWSER_KEY: "${{ secrets.BROWSER_KEY }}", PAYLOAD: "${{ inputs.payload }}", HOME: /root }
         run: |
-          t0=$(date +%s); b() { echo "BOOT $1 +$(( $(date +%s) - t0 ))s"; }
+          t0=$(date +%s); echo "t0 $t0" > /tmp/boot.txt
+          b() { echo "$1 $(( $(date +%s) - t0 ))" >> /tmp/boot.txt; echo "BOOT $1 +$(( $(date +%s) - t0 ))s"; }
           [ -d node_modules/patchright ] || npm ci --no-audit --no-fund >/dev/null 2>&1 || npm i --no-audit --no-fund >/dev/null 2>&1
           b npm
           # real Google Chrome FIRST (free; falls back to bundled Chromium): its installer uses apt, and the background screen-tool
           # install below would otherwise hold the apt lock and make Chrome fail. From the cache when present.
           if [ -x /opt/google/chrome/chrome ]; then ln -sf /opt/google/chrome/google-chrome /usr/bin/google-chrome-stable 2>/dev/null || true; else timeout 150 npx patchright install chrome >/dev/null 2>&1 || true; fi
+          [ -f /opt/google/chrome/chrome-sandbox ] && chown root:root /opt/google/chrome/chrome-sandbox && chmod 4755 /opt/google/chrome/chrome-sandbox || true
+          # v107: managed policy: no warning bar for the flags Patchright needs (--disable-blink-features=AutomationControlled
+          # keeps navigator.webdriver false, so it stays)
+          mkdir -p /etc/opt/chrome/policies/managed /etc/chromium/policies/managed
+          echo '{"CommandLineFlagSecurityWarningsEnabled": false}' | tee /etc/opt/chrome/policies/managed/alienus.json > /etc/chromium/policies/managed/alienus.json
           b chrome
-          mkdir -p /opt/alienus-tools
-          # screen tools in the background (x11vnc + free cloudflared quick tunnel); cached .debs/binary when present
-          ( if ls /opt/alienus-tools/*.deb >/dev/null 2>&1; then dpkg -i /opt/alienus-tools/*.deb >/dev/null 2>&1 || true; fi
-            command -v x11vnc >/dev/null || (apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq x11vnc >/dev/null 2>&1 \
-              && (cd /opt/alienus-tools && apt-get download x11vnc x11vnc-data libvncserver1 libvncclient1 >/dev/null 2>&1 || true))
+          mkdir -p /opt/alienus-tools/debs/partial
+          # screen tools in the background: TigerVNC's scraping server (v107: streams frames without a round trip each, ~5x
+          # the frame rate of x11vnc), x11vnc as fallback, the free cloudflared quick tunnel. Cached .debs/binary when present.
+          ( if ls /opt/alienus-tools/debs/*.deb >/dev/null 2>&1; then dpkg -i /opt/alienus-tools/debs/*.deb >/dev/null 2>&1 || true; fi
+            { command -v x0vncserver || command -v x0tigervncserver; } >/dev/null && command -v x11vnc >/dev/null \
+              || { apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq --no-install-recommends -o APT::Keep-Downloaded-Packages=true -o Dir::Cache::archives=/opt/alienus-tools/debs tigervnc-scraping-server tigervnc-tools x11vnc >/dev/null 2>&1; }
             [ -x /opt/alienus-tools/cloudflared ] || (curl -sL -o /opt/alienus-tools/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /opt/alienus-tools/cloudflared)
-            ln -sf /opt/alienus-tools/cloudflared /usr/local/bin/cloudflared; echo "BOOT tools +$(( $(date +%s) - t0 ))s" ) &
+            ln -sf /opt/alienus-tools/cloudflared /usr/local/bin/cloudflared; touch /tmp/.tools-done; b tools ) &
           command -v xvfb-run >/dev/null || (apt-get update -qq >/dev/null && apt-get install -y -qq xvfb >/dev/null)
+          b node
           xvfb-run -a -s "-screen 0 1440x900x24" node agent.mjs > /dev/null 2>&1 || true
           echo done

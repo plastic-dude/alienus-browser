@@ -5,6 +5,7 @@
 // its token and the callback URL; logins, cookies and files are fetched over TLS from Alienus at start and never printed.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { chromium } from 'patchright';
 import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
 import { startTakeover } from './takeover.mjs';
@@ -12,6 +13,14 @@ import { ensureExit, healthReport, ipOf, proxyFor, tzOf, untried } from './exits
 
 // v99: when this machine's job started (setup before node — npm, Chrome, apt — counted generously), for GitHub's 6 h limit
 const JOB_T0 = Date.now() - 6 * 60_000;
+const NODE_T0 = Date.now(); // v107: boot timings
+let EARLY_TK = null; // v107: a desktop's screen server + quick tunnel start while the browser starts
+/** v107: the workflow's BOOT marks (seconds since its run step began) from /tmp/boot.txt, plus the worker's own. */
+function bootMarks() {
+  const out = {};
+  try { for (const l of fs.readFileSync('/tmp/boot.txt', 'utf8').split('\n')) { const [k, v] = l.trim().split(/\s+/); if (/^[a-z_]{1,16}$/.test(k ?? '') && /^\d+$/.test(v ?? '')) out[k === 't0' ? 't0' : `${k}_s`] = k === 't0' ? v : Number(v); } } catch { /* not on a runner */ }
+  return { ...out, ...(cfg.t_exit_ms != null ? { exit_ms: cfg.t_exit_ms } : {}), ...(cfg.t_browser_ms != null ? { browser_ms: cfg.t_browser_ms } : {}), ...(cfg.t_page_ms != null ? { page_ms: cfg.t_page_ms } : {}), node_to_ready_ms: Date.now() - NODE_T0 };
+}
 const log = (...a) => { if (process.env.BW_DEBUG) console.log(...a); }; // public logs: silent unless debugging locally
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -57,6 +66,24 @@ async function geo() {
   try { const j = await (await fetch('http://ip-api.com/json/?fields=timezone,countryCode', { signal: AbortSignal.timeout(5000) })).json(); return j.timezone || 'America/New_York'; }
   catch { return 'America/New_York'; }
 }
+// v107: Chrome and Chromium run as the image's unprivileged user (pwuser) with Chrome's real sandbox ON. Running as root
+// forced Playwright's --no-sandbox, which made Chrome show "You are using an unsupported command-line flag: --no-sandbox.
+// Stability and security will suffer." on every desktop (David, 2027-01-01) and left every page unsandboxed. The workflow
+// gives the container CAP_SYS_ADMIN so Chrome's namespace sandbox can start; a managed policy
+// (CommandLineFlagSecurityWarningsEnabled=false, written by the workflow) stops the same bar for Patchright's
+// --disable-blink-features=AutomationControlled, which must stay (without it navigator.webdriver is true).
+// If the sandboxed start fails for any reason, the old root start is used and the Exit/engine note says so.
+export const SANDBOX_USER = process.env.BW_SANDBOX_USER || 'pwuser';
+const sh = (cmd) => spawnSync('sh', ['-c', cmd], { stdio: 'ignore', timeout: 15_000 }).status === 0;
+export function sandboxWrapper(exe, user = SANDBOX_USER) {
+  if (process.env.BW_NO_SANDBOX === '1' || process.getuid?.() !== 0 || !exe || !fs.existsSync(exe) || !sh(`id -u ${user}`)) return null;
+  const w = `/tmp/bw-as-${user}-${crypto.createHash('sha1').update(exe).digest('hex').slice(0, 8)}.sh`;
+  fs.writeFileSync(w, `#!/bin/sh\nexport HOME=/home/${user}\n` +
+    `if [ -n "$XAUTHORITY" ] && [ -r "$XAUTHORITY" ]; then cp "$XAUTHORITY" /tmp/.xauth-${user} && chown ${user} /tmp/.xauth-${user} && chmod 600 /tmp/.xauth-${user}; export XAUTHORITY=/tmp/.xauth-${user}; fi\n` +
+    `exec setpriv --reuid=${user} --regid=${user} --init-groups "${exe}" "$@"\n`, { mode: 0o755 });
+  fs.mkdirSync('/tmp/bw-dl', { recursive: true }); fs.chmodSync('/tmp/bw-dl', 0o1777);
+  return w;
+}
 async function openBrowser(fresh = false) {
   if (ctx) await ctx.close().catch(() => {});
   const dir = `/tmp/bw-profile-${process.pid}-${fresh ? Date.now() : 'main'}`;
@@ -79,7 +106,20 @@ async function openBrowser(fresh = false) {
       cfg.engine = pref;
     } catch (e) { log('engine', pref, e?.message); cfg.engine_error = `${pref} did not start (${String(e?.message ?? e).split('\n')[0].slice(0, 120)}); using Chrome`; ctx = null; }
   }
-  if (!ctx && pref !== 'chromium' && !process.env.BW_NO_CHROME && fs.existsSync('/opt/google/chrome/chrome')) ctx = await chromium.launchPersistentContext(dir, { ...opts, channel: 'chrome' }).then((c) => { cfg.engine = 'chrome'; return c; }).catch(() => null);
+  // v107: sandboxed first (as pwuser, no --no-sandbox), the old root start only if that fails
+  const sandboxed = async (exe, engine) => {
+    const w = sandboxWrapper(exe); if (!w) return null;
+    fs.mkdirSync(dir, { recursive: true }); sh(`chown -R ${SANDBOX_USER}:${SANDBOX_USER} '${dir}'`);
+    return chromium.launchPersistentContext(dir, { ...opts, executablePath: w, chromiumSandbox: true, downloadsPath: '/tmp/bw-dl' })
+      .then((c) => { cfg.engine = engine; cfg.sandbox = true; return c; })
+      .catch((e) => { cfg.sandbox = false; cfg.sandbox_error = String(e?.message ?? e).split('\n')[0].slice(0, 120); log('sandbox', cfg.sandbox_error); return null; });
+  };
+  const chromeExe = '/opt/google/chrome/chrome';
+  if (!ctx && pref !== 'chromium' && !process.env.BW_NO_CHROME && fs.existsSync(chromeExe)) {
+    ctx = await sandboxed(chromeExe, 'chrome');
+    if (!ctx) ctx = await chromium.launchPersistentContext(dir, { ...opts, channel: 'chrome' }).then((c) => { cfg.engine = 'chrome'; return c; }).catch(() => null);
+  }
+  if (!ctx) ctx = await sandboxed(chromium.executablePath(), 'chromium');
   if (!ctx) { ctx = await chromium.launchPersistentContext(dir, opts); cfg.engine = 'chromium'; }
   if (cfg.engine === 'firefox' || cfg.engine === 'webkit') await sleep(500);
   ctx.setDefaultTimeout(20_000);
@@ -378,10 +418,11 @@ export async function restoreTabsNow(r) {
 async function takeover(why, mode = 'control', o = {}) {
   const before = await captchaNow();
   let tk;
-  try { tk = await startTakeover(); }
+  const early = EARLY_TK; EARLY_TK = null;
+  try { tk = early ? await early.catch(() => startTakeover()) : await startTakeover(); }
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e), minutes: 0 }; } // v103: minutes 0 (was undefined: NaN deadline and a "NaN min" summary)
   const started = Date.now();
-  const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, sandbox: cfg.sandbox ?? null, sandbox_error: cfg.sandbox_error ?? null, timing: tk.timing ?? null, boot: bootMarks(), exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
   const idleMs = (cfg.idle_minutes ?? 30) * 60_000, jobMs = (cfg.job_minutes ?? 360) * 60_000;
   let migAt = cfg.desktop && cfg.migrate_at_minutes ? cfg.migrate_at_minutes * 60_000 : null, migrating = false;
@@ -574,18 +615,26 @@ async function main() {
   if (cfg.health_only) { const exits = await healthReport(cfg.exits); await call('exit_health', { exits }); await call('done', { success: true, summary: `exit health: ${exits.map((x) => `${x.id} ${x.ip ?? x.error}`).join(', ')}`, data: { exits } }); return; }
   // v93 exit pool: start on the exit Alienus ranked best for this site (falls back to the runner's own IP)
   const want = (cfg.exits ?? [])[0];
+  const tExit = Date.now();
+  // v107: a desktop starts its screen server and quick tunnel now, beside the exit and browser start (they only need the
+  // X display); the screen-ready call still waits for the browser. The tunnel was 10-26 s of every launch.
+  if (cfg.desktop && cfg.takeover) { EARLY_TK = startTakeover(); EARLY_TK.catch(() => {}); }
   let exitErr = null; // v103: a picked exit that didn't come up is said, never silently swapped
   if (want && want !== 'actions-direct' && !(await useExit(want))) { cfg.exit = 'actions-direct'; exitErr = `${want === 'actions-warp' ? 'WARP' : want === 'actions-tor' ? 'Tor' : want} didn't come up; using the machine's own IP`; }
   if (cfg.exit === 'actions-direct') { cfg.ip = await ipOf('actions-direct'); await call('exit_ip', { exit: 'actions-direct', ip: cfg.ip }); }
   LEDGER = newLedger(cfg.captcha_ledger ?? []);
   if (cfg.takeover) takeoverWanted = cfg.takeover;
+  cfg.t_exit_ms = Date.now() - tExit;
   await stage('exit', { exit: cfg.exit, ip: cfg.ip ?? null, ...(exitErr ? { error: exitErr } : {}) }); // v102: real launch stages
   stage('browser');
+  const tB = Date.now();
   await openBrowser();
+  cfg.t_browser_ms = Date.now() - tB;
   const first = cfg.resume_url || cfg.start_url;
   if (cfg.desktop && cfg.restore?.urls?.length) await restoreTabsNow(cfg.restore); // v99: a migrated / resumed desktop reopens its tabs
   else if (first) await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
   else if (cfg.desktop) await showHome(page); // v95 /screen: a neutral home page, not any task's site
+  cfg.t_page_ms = Date.now() - tB - cfg.t_browser_ms;
   let last = cfg.resume_note ?? 'started', steps = 0;
   const o2 = { deadline: Date.now() + (cfg.max_minutes ?? 40) * 60_000 };
   while (Date.now() < o2.deadline && steps < (cfg.max_steps ?? 60)) {

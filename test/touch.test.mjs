@@ -16,10 +16,15 @@ test('touch: tap = left click at the finger', () => {
   const r = rig('touch'); r.g.start([P(1, 50, 60)]); r.tick(80); r.g.end([P(1, 50, 60)]);
   assert.deepEqual(r.types(), ['move', 'down1', 'up1']); assert.equal(r.out[1].x, 50);
 });
-test('touch: long-press = right click; drag = left-drag', () => {
+test('touch (v107): long-press = right click; one-finger drag scrolls (never selects); long-press then drag = left-drag', () => {
   const r = rig('touch'); r.g.start([P(1, 50, 60)]); r.tick(T.longMs + 10); r.g.end([P(1, 50, 60)]);
   assert.deepEqual(r.types(), ['move', 'down4', 'up4']);
-  const d = rig('touch'); d.g.start([P(1, 10, 10)]); d.g.move([P(1, 40, 10)]); d.g.move([P(1, 80, 10)]); d.g.end([P(1, 80, 10)]);
+  const s = rig('touch'); s.g.start([P(1, 100, 400)]); s.g.move([P(1, 100, 380)]); s.g.move([P(1, 100, 300)]); s.g.move([P(1, 100, 250)]); s.g.end([P(1, 100, 250)]);
+  assert.ok(!s.types().some((x) => x.startsWith('down')), s.types().join(','));
+  const wheels = s.out.filter((a) => a.type === 'wheel'); assert.ok(wheels.length >= 4 && wheels.every((a) => a.dy === 1), 'finger up = page down (natural)');
+  const h = rig('touch'); h.g.start([P(1, 100, 100)]); h.g.move([P(1, 160, 102)]); h.g.end([P(1, 160, 102)]);
+  assert.ok(h.out.some((a) => a.type === 'wheel' && a.dx === -1), 'finger right = page left');
+  const d = rig('touch'); d.g.start([P(1, 10, 10)]); d.tick(T.longMs + 10); d.g.move([P(1, 40, 10)]); d.g.move([P(1, 80, 10)]); d.g.end([P(1, 80, 10)]);
   assert.deepEqual(d.types(), ['move', 'down1', 'move', 'move', 'up1']);
 });
 test('touch: two-finger drag scrolls the page when not zoomed, pans the view when zoomed; pinch zooms', () => {

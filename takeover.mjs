@@ -15,18 +15,23 @@ const VNC_PORT = 5900 + Math.floor(Math.random() * 50), BRIDGE_PORT = 6100 + Mat
 
 const rand = (n) => crypto.randomBytes(n).toString('base64url');
 const has = (cmd) => spawnSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }).status === 0;
+// v107: Debian/Ubuntu ship TigerVNC as x0tigervncserver / tigervncpasswd with x0vncserver / vncpasswd as alternatives
+const X0 = () => (has('x0vncserver') ? 'x0vncserver' : has('x0tigervncserver') ? 'x0tigervncserver' : null);
+const VPW = () => (has('vncpasswd') ? 'vncpasswd' : has('tigervncpasswd') ? 'tigervncpasswd' : null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** The tools come from the workflow's background install; wait for them, or install here as a last resort. */
 async function ensureTools(timeoutMs = 120_000) {
   const until = Date.now() + timeoutMs;
-  while (Date.now() < until && !(has('x11vnc') && has('cloudflared'))) await sleep(2000);
+  const vncOk = () => has('x11vnc') || (X0() && VPW());
+  // v107: the background install puts TigerVNC and x11vnc in together; wait for TigerVNC a little longer when only x11vnc is there
+  while (Date.now() < until && !(vncOk() && has('cloudflared') && (X0() || fs.existsSync('/tmp/.tools-done') || Date.now() > until - timeoutMs + 20_000))) await sleep(1000);
   if (!has('x11vnc') && process.getuid?.() === 0) spawnSync('sh', ['-c', 'apt-get install -y -qq x11vnc >/dev/null 2>&1 || (apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq x11vnc >/dev/null 2>&1)'], { stdio: 'ignore', timeout: 180_000 });
   if (!has('cloudflared')) {
     const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
     spawnSync('sh', ['-c', `curl -sL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch} && chmod +x /tmp/cloudflared`], { stdio: 'ignore', timeout: 120_000 });
   }
-  return { x11vnc: has('x11vnc'), cloudflared: has('cloudflared') ? 'cloudflared' : (fs.existsSync('/tmp/cloudflared') ? '/tmp/cloudflared' : null) };
+  return { x11vnc: has('x11vnc'), tiger: process.env.BW_VNC !== 'x11vnc' && X0() && VPW() ? { server: X0(), passwd: VPW() } : null, cloudflared: has('cloudflared') ? 'cloudflared' : (fs.existsSync('/tmp/cloudflared') ? '/tmp/cloudflared' : null) };
 }
 
 /** A minimal WebSocket -> TCP bridge on 127.0.0.1 that only serves /<path> for an allowed Origin. */
@@ -59,16 +64,37 @@ export function tunnelReason(buf) {
 }
 
 export async function startTakeover({ display = process.env.DISPLAY } = {}) {
+  const t0 = Date.now();
   const tools = await ensureTools();
-  if (!tools.x11vnc || !tools.cloudflared || !display) throw new Error(`takeover tools missing (x11vnc ${tools.x11vnc ? 'ok' : 'no'}, cloudflared ${tools.cloudflared ? 'ok' : 'no'}, display ${display ? 'ok' : 'no'})`);
+  const timing = { tools_ms: Date.now() - t0 };
+  if (!(tools.x11vnc || tools.tiger) || !tools.cloudflared || !display) throw new Error(`takeover tools missing (vnc ${tools.x11vnc || tools.tiger ? 'ok' : 'no'}, cloudflared ${tools.cloudflared ? 'ok' : 'no'}, display ${display ? 'ok' : 'no'})`);
   const path = crypto.randomBytes(32).toString('hex');
   const full = rand(6).slice(0, 8), view = rand(6).slice(0, 8); // VNC auth uses 8 chars; the 256-bit path is the real key
   const pf = `/tmp/.vncpw-${rand(6)}`;
-  fs.writeFileSync(pf, `${full}\n__BEGIN_VIEWONLY__\n${view}\n`, { mode: 0o600 });
   const procs = [];
-  const vnc = spawn('x11vnc', ['-display', display, '-rfbport', String(VNC_PORT), '-localhost', '-forever', '-shared', '-passwdfile', `rm:${pf}`, '-noxdamage', '-quiet', '-xkb', '-ncache', '0', '-cursor', 'most'], { stdio: 'ignore' });
-  procs.push(vnc);
-  for (let i = 0; i < 40; i++) { if (await new Promise((r) => { const s = net.connect(VNC_PORT, '127.0.0.1', () => { s.destroy(); r(true); }); s.on('error', () => r(false)); })) break; await sleep(250); }
+  const vncUp = async () => { for (let i = 0; i < 40; i++) { if (await new Promise((r) => { const s = net.connect(VNC_PORT, '127.0.0.1', () => { s.destroy(); r(true); }); s.on('error', () => r(false)); })) return true; await sleep(250); } return false; };
+  // v107: TigerVNC's scraping server first. It speaks Continuous Updates + Fence (noVNC asks for both), so frames stream
+  // without a round trip each: in a controlled test (real Chromium on Xvfb, 240 ms RTT) scrolling went from 0.4-2.7 fps
+  // on x11vnc to 5.5 fps at 3 Mbit/s and 32 fps at 20 Mbit/s, and a keystroke came back in RTT+15 ms instead of RTT+40-60.
+  // Its password file holds the full and the view-only password (vncpasswd -f); it is re-read on every (re)connect, so it
+  // stays until the session ends. x11vnc stays as the fallback.
+  let server = null;
+  if (tools.tiger) {
+    const r = spawnSync(tools.tiger.passwd, ['-f'], { input: `${full}\n${view}\n`, timeout: 10_000 });
+    if (r.status === 0 && r.stdout?.length >= 16) {
+      fs.writeFileSync(pf, r.stdout, { mode: 0o600 });
+      const v = spawn(tools.tiger.server, ['-display', display, '-rfbport', String(VNC_PORT), '-localhost', '-SecurityTypes', 'VncAuth', '-PasswordFile', pf, '-AlwaysShared', '-FrameRate', '60', '-PollingCycle', '20'], { stdio: 'ignore' });
+      procs.push(v);
+      if (await vncUp()) server = 'tigervnc'; else { try { v.kill('SIGTERM'); } catch { /* gone */ } procs.pop(); }
+    }
+  }
+  if (!server) {
+    if (!tools.x11vnc) throw new Error('the screen server did not start (TigerVNC failed and x11vnc is missing)');
+    fs.writeFileSync(pf, `${full}\n__BEGIN_VIEWONLY__\n${view}\n`, { mode: 0o600 });
+    const vnc = spawn('x11vnc', ['-display', display, '-rfbport', String(VNC_PORT), '-localhost', '-forever', '-shared', '-passwdfile', `rm:${pf}`, '-quiet', '-xkb', '-ncache', '0', '-cursor', 'most', '-wait', '5', '-defer', '5', '-nonap'], { stdio: 'ignore' });
+    procs.push(vnc); await vncUp(); server = 'x11vnc';
+  }
+  timing.vnc_ms = Date.now() - t0; timing.server = server;
   const state = { conns: 0, closed: false, everConnected: false, lastConn: 0 };
   const br = await bridge(path, state);
   // v103: the quick tunnel is asked for up to twice: QUIC first, then HTTP/2 (UDP to Cloudflare's edge can be refused on a
@@ -87,8 +113,10 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
     try { cf.kill('SIGTERM'); } catch { /* gone */ }
     why.push(`${proto}: ${tunnelReason(r.buf)}`);
   }
+  timing.tunnel_ms = Date.now() - t0; timing.tunnel_tries = why.length + (host ? 1 : 0);
   if (!host) { stop(); throw new Error(`the free tunnel did not come up (${why.join('; ')})`); }
   // the quick tunnel needs a few seconds before its DNS name answers
   let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
-  return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop };
+  timing.ready_ms = Date.now() - t0;
+  return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing };
 }

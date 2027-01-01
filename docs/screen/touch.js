@@ -1,6 +1,7 @@
 // Alienus live screen: touch gestures (v92). Pure: it turns touch points into actions, app.js sends them to the browser.
 // Two modes, David's choice is remembered:
-//  touch  (default) the finger is the mouse: tap = click, long-press = right click, drag = left-drag (select),
+//  touch  (default) tap = click, one-finger drag = scroll the page (v107: it used to hold the mouse button and select
+//         text), long-press = right click, long-press then drag = left-drag (select / drag),
 //         two fingers: pinch = zoom the view, drag = pan the view when zoomed in, else scroll the page.
 //  cursor (trackpad) the finger moves a visible cursor: tap = left click, two-finger tap = right click,
 //         two-finger drag = scroll, double-tap-and-drag = drag/select, pinch = zoom the view.
@@ -10,7 +11,7 @@ const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
 export class Gestures {
-  /** emit(action): {type:'move',x,y} | {type:'button',x,y,down,mask} | {type:'wheel',x,y,dy} (dy>0 = down)
+  /** emit(action): {type:'move',x,y} | {type:'button',x,y,down,mask} | {type:'wheel',x,y,dy} (dy>0 = down) | {type:'wheel',x,y,dx} (dx>0 = right)
    *  | {type:'cursor',dx,dy} | {type:'zoom',factor,cx,cy} | {type:'pan',dx,dy}
    *  at(): current cursor position (cursor mode). canPan(): true when the view is bigger than the box. */
   constructor({ mode = 'touch', emit, at = () => ({ x: 0, y: 0 }), canPan = () => false, now = () => Date.now(), timer = (f, ms) => setTimeout(f, ms), clear = (h) => clearTimeout(h) }) {
@@ -29,7 +30,8 @@ export class Gestures {
       const dbl = this.lastTap && t - this.lastTap.t < T.dblMs && (this.mode === 'cursor' || dist(p, this.lastTap) < 30);
       this.g = { kind: 'one', t0: t, moved: false, dbl, last: { x: p.x, y: p.y } };
       if (this.mode === 'touch') {
-        this.long = this.timer(() => { this.long = null; if (this.g?.kind === 'one' && !this.g.moved) { this.g.kind = 'done'; this._click(p.x, p.y, 4); } }, T.longMs);
+        // v107: a held finger arms select/drag; released without moving it is a right click
+        this.long = this.timer(() => { this.long = null; if (this.g?.kind === 'one' && !this.g.moved) { this.g.held = true; this.onHold?.(); } }, T.longMs);
       }
     } else if (n === 2) {
       if (this.long) { this.clear(this.long); this.long = null; }
@@ -45,10 +47,15 @@ export class Gestures {
     if (g.kind === 'one' && ps.length === 1) {
       const p = ps[0];
       if (!g.moved && Math.hypot(p.x - p.x0, p.y - p.y0) < T.tapMove) return;
-      if (!g.moved) { g.moved = true; if (this.long) { this.clear(this.long); this.long = null; } }
-      if (this.mode === 'touch') {
+      if (!g.moved) { g.moved = true; g.acc = 0; g.accX = 0; if (this.long) { this.clear(this.long); this.long = null; } }
+      if (this.mode === 'touch' && g.held) { // long-press then drag: hold the left button (select text, drag things)
         if (!g.dragging) { g.dragging = true; this.emit({ type: 'move', x: p.x0, y: p.y0 }); this.emit({ type: 'button', x: p.x0, y: p.y0, down: true, mask: 1 }); this.dragAt = () => ({ x: p.x, y: p.y }); }
         this.emit({ type: 'move', x: p.x, y: p.y });
+      } else if (this.mode === 'touch') { // v107: one finger scrolls the page (natural direction), like any phone
+        const dy = p.y - g.last.y, dx = p.x - g.last.x; g.last = { x: p.x, y: p.y };
+        g.acc += dy; g.accX += dx;
+        while (Math.abs(g.acc) >= T.wheelStep) { const s = Math.sign(g.acc); g.acc -= s * T.wheelStep; this.emit({ type: 'wheel', x: p.x0, y: p.y0, dy: -s }); }
+        while (Math.abs(g.accX) >= T.wheelStep * 1.5) { const s = Math.sign(g.accX); g.accX -= s * T.wheelStep * 1.5; this.emit({ type: 'wheel', x: p.x0, y: p.y0, dx: -s }); }
       } else {
         const dx = (p.x - g.last.x) * T.accel, dy = (p.y - g.last.y) * T.accel;
         g.last = { x: p.x, y: p.y };
@@ -80,6 +87,7 @@ export class Gestures {
       if (this.long) { this.clear(this.long); this.long = null; }
       const p = lifted[0] ?? g.last;
       if (g.dragging) this._up();
+      else if (g.held && !g.moved && this.mode === 'touch') this._click(p.x, p.y, 4); // v107: long-press released = right click
       else if (!g.moved && t - g.t0 < T.tapMs + 400) {
         if (this.mode === 'touch') this._click(p.x, p.y, 1);
         else { const c = this.at(); this._click(c.x, c.y, 1); }

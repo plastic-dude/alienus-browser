@@ -6,10 +6,10 @@
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
-import { Gestures, baseSize, clampPan } from './touch.js?v=103.3';
-import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=103.3';
-import { bootRows, stallLine, fmtDur } from './stages.js?v=103.3';
-const VER = '103.3'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
+import { Gestures, baseSize, clampPan } from './touch.js?v=107';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=107';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=107';
+const VER = '107'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -145,7 +145,14 @@ function labelMode() {
 // ---- on-screen keyboard: a hidden input takes the phone's keyboard; keys go to the remote browser ----
 const kb = $('kb');
 const send = (sym, code) => { if (rfb && mode !== 'watch') rfb.sendKey(sym, code); };
-const sendChar = (ch) => { const sym = keysyms.lookup(ch.codePointAt(0)); if (sym) send(sym); };
+// v107: TigerVNC's server types the key it is sent without adding Shift, so "A" arrived as "a" and "!" as "1". Capitals and
+// the shifted US-keyboard symbols are sent inside a Shift press (x11vnc, the fallback, handles the same sequence fine).
+const SHIFTED = /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/;
+const sendChar = (ch) => {
+  const sym = keysyms.lookup(ch.codePointAt(0)); if (!sym) return;
+  if (!SHIFTED.test(ch) || !rfb || mode === 'watch') return send(sym);
+  rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', true); rfb.sendKey(sym, null); rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', false);
+};
 const SPECIAL = { Backspace: KeyTable.XK_BackSpace, Enter: KeyTable.XK_Return, Tab: KeyTable.XK_Tab, Escape: KeyTable.XK_Escape, ArrowLeft: KeyTable.XK_Left, ArrowRight: KeyTable.XK_Right, ArrowUp: KeyTable.XK_Up, ArrowDown: KeyTable.XK_Down, Delete: KeyTable.XK_Delete };
 const SENTINEL = '__';
 const resetKb = () => { kb.value = SENTINEL; kb.setSelectionRange(SENTINEL.length, SENTINEL.length); };
@@ -287,7 +294,7 @@ const gestures = new Gestures({
     const p = toEl(a.x, a.y); if (!p) return;
     if (a.type === 'move') rfb._handleMouseMove(p.x, p.y);
     else if (a.type === 'button') { rfb._handleMouseButton(p.x, p.y, a.down, a.mask); if (a.down) haptic(); }
-    else if (a.type === 'wheel') { const m = a.dy > 0 ? 1 << 4 : 1 << 3; rfb._handleMouseButton(p.x, p.y, true, m); rfb._handleMouseButton(p.x, p.y, false, m); }
+    else if (a.type === 'wheel') { const m = a.dx ? (a.dx > 0 ? 1 << 6 : 1 << 5) : a.dy > 0 ? 1 << 4 : 1 << 3; rfb._handleMouseButton(p.x, p.y, true, m); rfb._handleMouseButton(p.x, p.y, false, m); } // v107: dx = sideways scroll (buttons 6/7)
   },
 });
 const pts = (e) => [...e.changedTouches].map((t) => ({ id: t.identifier, x: t.clientX, y: t.clientY }));
@@ -327,7 +334,8 @@ function placeOrb(p, save = true) {
   if (save) pref.set('orb', JSON.stringify({ x: orbPos.x, y: orbPos.y }));
   if (menuOpen) positionMenu();
 }
-function wakeOrb() { orb.classList.remove('idle'); orb.style.pointerEvents = ''; clearTimeout(idleT); idleT = setTimeout(() => { if (!menuOpen) { orb.classList.add('idle'); orb.style.pointerEvents = 'none'; } }, 3000); }
+// v107: the faded (idle) orb still takes a tap: it used to turn off pointer events, so a tap on it went through to the page
+function wakeOrb() { orb.classList.remove('idle'); orb.style.pointerEvents = ''; clearTimeout(idleT); idleT = setTimeout(() => { if (!menuOpen) orb.classList.add('idle'); }, 3000); }
 function dodge(tap) { if (!orbPos || menuOpen) return; const d = orbDodge(orbPos, tap, vpw(), vph(), orbOpts()); if (d) placeOrb(d); }
 let drag = null;
 orb.addEventListener('pointerdown', (e) => { e.preventDefault(); orb.setPointerCapture?.(e.pointerId); drag = { sx: e.clientX, sy: e.clientY, ox: orbPos.x, oy: orbPos.y, moved: false }; wakeOrb(); });

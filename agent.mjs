@@ -361,7 +361,7 @@ export async function restoreTabsNow(r) {
   for (let i = 0; i < urls.length; i++) {
     const p = i === 0 ? page : await ctx.newPage().catch(() => null);
     if (!p) continue;
-    if (/^https?:\/\//i.test(urls[i])) await p.goto(urls[i], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {}); else await showHome(p);
+    if (/^https?:\/\//i.test(urls[i])) await p.goto(urls[i], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch((e) => { cfg.restore_err = String(e?.message ?? e).split('\n')[0].slice(0, 120); }); else await showHome(p);
   }
   const list = liveTabs(), a = list[Math.min(Math.max(0, r.active ?? 0), list.length - 1)];
   if (a) { await a.bringToFront().catch(() => {}); page = a; }
@@ -375,7 +375,7 @@ async function takeover(why, mode = 'control', o = {}) {
   try { tk = await startTakeover(); }
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e) }; }
   const started = Date.now();
-  const r = await call('takeover_ready', { ...tk.secrets, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
   const idleMs = (cfg.idle_minutes ?? 30) * 60_000, jobMs = (cfg.job_minutes ?? 360) * 60_000;
   let migAt = cfg.desktop && cfg.migrate_at_minutes ? cfg.migrate_at_minutes * 60_000 : null, migrating = false;

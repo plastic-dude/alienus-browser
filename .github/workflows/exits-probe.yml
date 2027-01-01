@@ -1,0 +1,19 @@
+name: exits-probe
+on:
+  push: { branches: [exits-probe] }
+  workflow_dispatch: {}
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: mcr.microsoft.com/playwright:v1.66.1-noble
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          export HOME=/root
+          npm ci --no-audit --no-fund >/dev/null 2>&1 || npm i --no-audit --no-fund >/dev/null 2>&1
+          command -v xvfb-run >/dev/null || (apt-get update -qq >/dev/null && apt-get install -y -qq xvfb >/dev/null)
+          timeout 150 npx patchright install chrome >/dev/null 2>&1 || true
+          bash exits.sh all
+          xvfb-run -a -s "-screen 0 1440x900x24" node probe.mjs 2>&1 | grep '^EXIT '

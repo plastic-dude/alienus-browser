@@ -124,6 +124,11 @@ kb.addEventListener('input', () => { const v = kb.value; if (v.startsWith(SENTIN
 const sink = $('kbSink');
 let wantKb = false, guardUntil = 0, vvBase = 0, vvW = 0, reHid = 0;
 const kbOpen = () => document.activeElement === kb;
+// v99 (David's iPhone, 2027-01-01: the launcher's Start page field lost the keyboard after "q/"): every keyboard guard
+// below is scoped to the hidden remote-keyboard input, and only while the remote screen is what he is looking at.
+// Real inputs (launcher, address bar, site field, the vault and code forms) are never blurred, re-hidden or intercepted.
+const screenActive = () => !!(sess && rfb) && $('launcher').hidden && $('navSheet').hidden && $('sessSheet').hidden;
+const realInput = (el) => !!el && el !== kb && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? '') || el.isContentEditable) && !el.closest?.('#screen');
 function vvShrink() { // how much shorter the visible area is than the tallest we've seen at this width
   const vv = window.visualViewport; if (!vv) return 0;
   if (Math.abs(vv.width - vvW) > 40) { vvW = vv.width; vvBase = 0; } // rotated: learn the full height again
@@ -138,9 +143,9 @@ function hideKb() {
   wantKb = false; guardUntil = Date.now() + 1500;
   tgHideKb();                                                   // 1. Telegram's native call (iOS/Android clients 9.1+)
   kb.readOnly = true; kb.blur();                                // 2a. a read-only field can't hold the keyboard
-  try { document.activeElement?.blur?.(); } catch { /* none */ } // 2b. whatever else has focus
+  try { const a = document.activeElement; if (a && !realInput(a) && a.closest?.('#screen, #wrap')) a.blur?.(); } catch { /* none */ } // 2b. noVNC's own focus only, never a real input
   try { rfb?.blur(); } catch { /* not connected */ }            //     noVNC's canvas (it has no text input of its own)
-  try { sink.focus({ preventScroll: true }); } catch { /* old engine */ } // 2c. focus parks on a non-input element
+  try { if (!realInput(document.activeElement)) sink.focus({ preventScroll: true }); } catch { /* old engine */ } // 2c. focus parks on a non-input element
   kb.style.display = 'none';                                    // 2d. a removed field drops the keyboard on iOS
   requestAnimationFrame(() => setTimeout(() => { kb.style.display = ''; kbLabel(); }, 60));
   kbLabel(); setTimeout(kbLabel, 350); setTimeout(kbLabel, 800);
@@ -155,16 +160,15 @@ function showKb() {
 // nothing may take the keyboard back unless David asked for it: not iOS re-focusing the field, not the canvas, not noVNC
 document.addEventListener('focusin', (e) => {
   const t = e.target;
-  if (wantKb && t === kb) return;
-  if (t?.closest?.('.sheet, #launcher')) return; // v95: the address bar and the launcher are real inputs
-  if (t === kb || /^(INPUT|TEXTAREA|SELECT)$/.test(t?.tagName ?? '') || t?.isContentEditable || (Date.now() < guardUntil && t !== sink)) {
-    try { t.blur?.(); } catch { /* gone */ } kb.readOnly = true; if (Date.now() < guardUntil) tgHideKb(); kbLabel();
-  }
+  if (realInput(t) || t?.closest?.('.sheet, #launcher, #menu')) return; // real inputs and sheets: never touched
+  if (t === kb) { if (wantKb && screenActive()) return; try { kb.blur(); } catch { /* gone */ } kb.readOnly = true; kbLabel(); return; }
+  if (screenActive() && Date.now() < guardUntil && t !== sink && t?.closest?.('#screen, #wrap')) { try { t.blur?.(); } catch { /* gone */ } tgHideKb(); kbLabel(); }
 }, true);
 kb.addEventListener('focus', kbLabel); kb.addEventListener('blur', () => setTimeout(kbLabel, 0));
 const toggleKb = () => { haptic(); if (kbShown() || kbOpen() || wantKb) hideKb(); else showKb(); };
 // the real keyboard drives the button; if iOS re-opens it when nobody asked, put it away again (at most twice in a row)
 function kbSync() {
+  if (!screenActive() || realInput(document.activeElement)) { if (!kbOpen()) wantKb = false; reHid = 0; kbLabel(); return; } // v99: never re-hide outside the screen view
   const shown = kbShown();
   if (shown && !wantKb && !kbOpen() && reHid < 2) { reHid++; hideKb(); return; }
   if (!shown && !wantKb) reHid = 0;
@@ -174,7 +178,7 @@ function kbSync() {
 window.visualViewport?.addEventListener('resize', kbSync);
 try { tg?.onEvent?.('viewportChanged', kbSync); } catch { /* old client */ }
 document.addEventListener('touchstart', (e) => {
-  if (!(kbShown() || kbOpen()) || e.target.closest?.('#menu, #orb, .sheet')) return;
+  if (!screenActive() || !kbOpen() || realInput(e.target) || e.target.closest?.('#menu, #orb, .sheet, #launcher')) return; // v99: only the remote keyboard
   const t = e.touches[0], c = canvasRect();
   const onScreen = c && t.clientX >= c.left && t.clientX <= c.right && t.clientY >= c.top && t.clientY <= c.bottom && e.target.closest?.('#wrap');
   if (!onScreen) { e.preventDefault(); e.stopPropagation(); hideKb(); }
@@ -401,7 +405,7 @@ async function openLauncher() {
   if (j.default.profile?.startsWith('site:')) { $('profSite').value = j.default.profile.slice(5); }
   if (!$('startUrl').value) $('startUrl').value = params.get('start') || j.default.start || '';
   $('defLine').textContent = `Default: ${j.engines.find((e) => e.id === j.default.engine)?.label ?? j.default.engine} · ${exitName(j.default.exit)} · ${j.default.profile === 'fresh' ? 'fresh' : j.default.profile?.startsWith('site:') ? j.default.profile.slice(5) : 'my'} profile`;
-  $('limits').textContent = j.limits.text;
+  $('limits').textContent = /lasts \d+ min|killed at|\d+ min\b/i.test(j.limits.text ?? '') ? `Up to ${j.limits.pool} browsers at once. Each one is its own cloud machine (about a minute to start).` : (j.limits.text ?? ''); // v99: no time limits shown
   const eng = $('engines'); eng.innerHTML = '';
   for (const e of j.engines) { const b = document.createElement('button'); b.type = 'button'; b.textContent = e.label; b.title = e.note; b.dataset.id = e.id; b.className = pick.engine === e.id ? 'on' : ''; b.addEventListener('click', () => { pick.engine = e.id; for (const x of eng.children) x.classList.toggle('on', x.dataset.id === e.id); haptic(); }); eng.appendChild(b); }
   const ex = $('exits'); ex.innerHTML = '';

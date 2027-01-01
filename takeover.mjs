@@ -9,7 +9,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 
-export const SESSION_MAX_MS = 30 * 60_000; // a takeover link lives 30 minutes at most (David), or until Done
+export const SESSION_MAX_MS = 360 * 60_000; // v99: no fixed length (the worker ends it on Done, 30 min idle, or the 6 h job limit)
 export const ALLOWED_ORIGINS = ['https://plastic-dude.github.io'];
 const VNC_PORT = 5900 + Math.floor(Math.random() * 50), BRIDGE_PORT = 6100 + Math.floor(Math.random() * 500);
 

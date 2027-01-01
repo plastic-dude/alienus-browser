@@ -7,9 +7,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { chromium } from 'patchright';
 import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
-import { SESSION_MAX_MS, startTakeover } from './takeover.mjs';
+import { startTakeover } from './takeover.mjs';
 import { ensureExit, healthReport, ipOf, proxyFor, tzOf, untried } from './exits.mjs';
 
+// v99: when this machine's job started (setup before node — npm, Chrome, apt — counted generously), for GitHub's 6 h limit
+const JOB_T0 = Date.now() - 6 * 60_000;
 const log = (...a) => { if (process.env.BW_DEBUG) console.log(...a); }; // public logs: silent unless debugging locally
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -353,29 +355,56 @@ export async function runNav(c) {
     const rest = liveTabs(); page = rest[Math.min(c.tab, rest.length - 1)] ?? rest[0]; await page?.bringToFront().catch(() => {});
   }
 }
+/** v99: reopen the previous machine's tabs (home pages as home), the active one in front. */
+export async function restoreTabsNow(r) {
+  const urls = (r.urls ?? []).slice(0, 12);
+  for (let i = 0; i < urls.length; i++) {
+    const p = i === 0 ? page : await ctx.newPage().catch(() => null);
+    if (!p) continue;
+    if (/^https?:\/\//i.test(urls[i])) await p.goto(urls[i], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch((e) => { cfg.restore_err = String(e?.message ?? e).split('\n')[0].slice(0, 120); }); else await showHome(p);
+  }
+  const list = liveTabs(), a = list[Math.min(Math.max(0, r.active ?? 0), list.length - 1)];
+  if (a) { await a.bringToFront().catch(() => {}); page = a; }
+}
 // ---------- live takeover (David drives from the Telegram Mini App) ----------
-/** Open the screen for David, wait until he taps Done (or 30 minutes), close it, and report what changed. */
+/** Open the screen for David and keep it open while he uses it (v99: no fixed length). It ends when he taps Done, after
+ *  30 min with the Mini App closed and no input, or (a desktop) it moves itself to a fresh machine before the 6 h job limit. */
 async function takeover(why, mode = 'control', o = {}) {
   const before = await captchaNow();
   let tk;
   try { tk = await startTakeover(); }
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e) }; }
   const started = Date.now();
-  const r = await call('takeover_ready', { ...tk.secrets, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
-  const maxMs = Math.min(60, Math.max(5, Number(cfg.takeover_minutes ?? SESSION_MAX_MS / 60000))) * 60_000;
+  const idleMs = (cfg.idle_minutes ?? 30) * 60_000, jobMs = (cfg.job_minutes ?? 360) * 60_000;
+  let migAt = cfg.desktop && cfg.migrate_at_minutes ? cfg.migrate_at_minutes * 60_000 : null, migrating = false;
+  let lastActive = Date.now();
   let ack = 0, lastThumb = 0;
   if (!r.error && !r.stop) {
-    const waitOpen = (cfg.takeover_open_seconds ?? 600) * 1000; // nobody opened it in 10 min: close and pause (David can reopen)
-    while (Date.now() - started < maxMs) {
+    const waitOpen = (cfg.takeover_open_seconds ?? 600) * 1000; // a task's wall screen nobody opened in 10 min: pause (Take over reopens)
+    for (;;) {
       await sleep(tk.state.conns > 0 ? 1500 : 4000); // v95: snappier while David is on it (his address bar / tabs)
       let thumb; // v95 session switcher: a small picture of each desktop every ~30 s
       if (cfg.desktop && Date.now() - lastThumb > 30_000) { lastThumb = Date.now(); thumb = (await page.screenshot({ type: 'jpeg', quality: 18, timeout: 5000 }).catch(() => null))?.toString('base64'); }
+      if (tk.state.conns > 0) lastActive = Date.now();
       const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb });
-      for (const c of p.cmds ?? []) { if (Number(c.seq) <= ack) continue; try { await runNav(c); } catch (e) { log('nav', e?.message); } ack = Number(c.seq); }
+      for (const c of p.cmds ?? []) { if (Number(c.seq) <= ack) continue; try { await runNav(c); } catch (e) { log('nav', e?.message); } ack = Number(c.seq); lastActive = Date.now(); }
+      for (const k of ['input_at', 'app_at']) { const v = Date.parse(p[k] ?? '') || 0; if (v && v <= Date.now() + 5000) lastActive = Math.max(lastActive, Math.min(v, Date.now())); }
       if (p.stop) { outcome = 'stopped'; break; }
       if (p.state === 'done' || p.state === 'skip') { outcome = p.state; break; }
-      if (!tk.state.everConnected && Date.now() - started > waitOpen) { outcome = 'unopened'; break; }
+      if (p.state === 'migrated') { outcome = 'migrated'; break; } // the fresh machine is up and the Mini App moved to it
+      const now = Date.now();
+      if (now - JOB_T0 >= jobMs - 8 * 60_000) { outcome = 'capped'; break; } // never let GitHub kill it mid-save
+      if (migAt && !migrating && now - JOB_T0 >= migAt) { // v99: hand over to a fresh machine: same profile, live cookies, tabs
+        migrating = true;
+        const st = await ctx.storageState().catch(() => null);
+        const tl = await tabList().catch(() => []);
+        const m = await call('desk_migrate', { storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null, tabs: tl.map((t) => ({ url: t.url, active: t.active })), active: tl.findIndex((t) => t.active) });
+        if (m?.error) { migrating = false; migAt += 10 * 60_000; log('migrate', m.error); } // try again in 10 min (still well inside the limit)
+      }
+      if (!cfg.desktop && !tk.state.everConnected && now - started > waitOpen) { outcome = 'unopened'; break; }
+      if (now - lastActive >= idleMs) { outcome = 'idle'; break; } // Mini App closed and no input for 30 min
     }
   } else outcome = 'refused';
   tk.stop();
@@ -383,7 +412,8 @@ async function takeover(why, mode = 'control', o = {}) {
   page = tabs.filter((t) => !t.isClosed()).slice(-1)[0] ?? page;
   const after = await captchaNow();
   const st = await ctx.storageState().catch(() => null);
-  const res = await call('takeover_end', { outcome, minutes: Math.round((Date.now() - started) / 60000), url: page.url(), site: siteOfUrl(page.url()), captcha_before: before, captcha_after: after, used: tk.state.everConnected,
+  const endTabs = cfg.desktop ? (await tabList().catch(() => [])).map((t) => ({ url: t.url, active: t.active })) : undefined;
+  const res = await call('takeover_end', { outcome, minutes: Math.round((Date.now() - started) / 60000), url: page.url(), site: siteOfUrl(page.url()), captcha_before: before, captcha_after: after, used: tk.state.everConnected, tabs: endTabs, active: endTabs ? endTabs.findIndex((t) => t.active) : undefined,
     storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null });
   if (before && !after && tk.state.everConnected) record(LEDGER, challengeKey(siteOfUrl(page.url()), before), 'human', true);
   return { outcome, used: tk.state.everConnected, before, after, resume: res?.resume ?? null, minutes: (Date.now() - started) / 60000 };
@@ -544,7 +574,8 @@ async function main() {
   if (cfg.takeover) takeoverWanted = cfg.takeover;
   await openBrowser();
   const first = cfg.resume_url || cfg.start_url;
-  if (first) await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
+  if (cfg.desktop && cfg.restore?.urls?.length) await restoreTabsNow(cfg.restore); // v99: a migrated / resumed desktop reopens its tabs
+  else if (first) await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
   else if (cfg.desktop) await showHome(page); // v95 /screen: a neutral home page, not any task's site
   let last = cfg.resume_note ?? 'started', steps = 0;
   const o2 = { deadline: Date.now() + (cfg.max_minutes ?? 40) * 60_000 };
@@ -553,7 +584,7 @@ async function main() {
       const w = takeoverWanted; takeoverWanted = null;
       const t = await takeover(w.why ?? 'screen', w.mode ?? 'control');
       o2.deadline += t.minutes * 60_000;
-      if (cfg.screen_only) return finish({ type: 'done', success: t.outcome === 'done', summary: `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
+      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
       last = takeoverNote(t);
     }
     steps++;

@@ -379,7 +379,7 @@ async function takeover(why, mode = 'control', o = {}) {
   const before = await captchaNow();
   let tk;
   try { tk = await startTakeover(); }
-  catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e) }; }
+  catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e), minutes: 0 }; } // v103: minutes 0 (was undefined: NaN deadline and a "NaN min" summary)
   const started = Date.now();
   const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
@@ -592,7 +592,7 @@ async function main() {
       const w = takeoverWanted; takeoverWanted = null;
       const t = await takeover(w.why ?? 'screen', w.mode ?? 'control');
       o2.deadline += t.minutes * 60_000;
-      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
+      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'failed' ? `The screen didn't open: ${String(t.error ?? 'unknown error').slice(0, 160)}` : t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
       last = takeoverNote(t);
     }
     steps++;

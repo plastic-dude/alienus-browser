@@ -51,6 +51,13 @@ async function bridge(path, state) {
 }
 
 /** Start a session. Returns the secrets for Alienus (never printed) and a stop() handle. */
+/** The last meaningful cloudflared line, with every URL/host removed (safe to store). */
+export function tunnelReason(buf) {
+  const lines = String(buf ?? '').split('\n').map((l) => l.replace(/https?:\/\/\S+/g, '<url>').replace(/[a-z0-9-]+\.trycloudflare\.com/g, '<host>').replace(/^\S+\s+(INF|ERR|WRN|DBG)\s+/, '$1 ').trim()).filter(Boolean);
+  const bad = lines.filter((l) => /^(ERR|WRN)|error|fail|429|refused|timeout|exit /i.test(l));
+  return ((bad.length ? bad : lines).slice(-2).join(' | ') || 'no output').slice(0, 180);
+}
+
 export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   const tools = await ensureTools();
   if (!tools.x11vnc || !tools.cloudflared || !display) throw new Error(`takeover tools missing (x11vnc ${tools.x11vnc ? 'ok' : 'no'}, cloudflared ${tools.cloudflared ? 'ok' : 'no'}, display ${display ? 'ok' : 'no'})`);
@@ -64,15 +71,23 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   for (let i = 0; i < 40; i++) { if (await new Promise((r) => { const s = net.connect(VNC_PORT, '127.0.0.1', () => { s.destroy(); r(true); }); s.on('error', () => r(false)); })) break; await sleep(250); }
   const state = { conns: 0, closed: false, everConnected: false, lastConn: 0 };
   const br = await bridge(path, state);
-  const cf = spawn(tools.cloudflared, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${BRIDGE_PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
-  procs.push(cf);
-  const host = await new Promise((resolve) => {
-    let buf = ''; const t = setTimeout(() => resolve(null), 45_000);
-    const on = (d) => { buf += d.toString(); const m = buf.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)/); if (m) { clearTimeout(t); resolve(m[1]); } if (buf.length > 20000) buf = buf.slice(-4000); };
-    cf.stdout.on('data', on); cf.stderr.on('data', on);
-  });
+  // v103: the quick tunnel is asked for up to twice: QUIC first, then HTTP/2 (UDP to Cloudflare's edge can be refused on a
+  // runner). The reason cloudflared gave (URLs stripped, nothing secret) goes into the error so a failure is explained.
   const stop = () => { state.closed = true; br.close(); for (const p of procs) { try { p.kill('SIGTERM'); } catch { /* gone */ } } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
-  if (!host) { stop(); throw new Error('the free tunnel did not come up'); }
+  let host = null; const why = [];
+  for (const proto of ['quic', 'http2']) {
+    const cf = spawn(tools.cloudflared, ['tunnel', '--no-autoupdate', '--protocol', proto, '--url', `http://127.0.0.1:${BRIDGE_PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(cf);
+    const r = await new Promise((resolve) => {
+      let buf = ''; const t = setTimeout(() => resolve({ host: null, buf }), proto === 'quic' ? 40_000 : 45_000);
+      const on = (d) => { buf += d.toString(); const m = buf.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)/); if (m) { clearTimeout(t); resolve({ host: m[1], buf }); } if (buf.length > 20000) buf = buf.slice(-4000); };
+      cf.stdout.on('data', on); cf.stderr.on('data', on); cf.on('exit', (c) => { clearTimeout(t); resolve({ host: null, buf: buf + `\nexit ${c}` }); });
+    });
+    if (r.host) { host = r.host; break; }
+    try { cf.kill('SIGTERM'); } catch { /* gone */ }
+    why.push(`${proto}: ${tunnelReason(r.buf)}`);
+  }
+  if (!host) { stop(); throw new Error(`the free tunnel did not come up (${why.join('; ')})`); }
   // the quick tunnel needs a few seconds before its DNS name answers
   let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
   return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop };

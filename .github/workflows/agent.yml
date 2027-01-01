@@ -27,14 +27,18 @@ jobs:
             node_modules
             /opt/google/chrome
             /opt/alienus-tools
-          key: boot-v1-${{ hashFiles('package-lock.json') }}-chrome-2027w01
-          restore-keys: boot-v1-${{ hashFiles('package-lock.json') }}-
+          key: boot-v2-${{ hashFiles('package-lock.json') }}-chrome-2027w01
+          restore-keys: boot-v2-${{ hashFiles('package-lock.json') }}-
       - name: run
         env: { BROWSER_KEY: "${{ secrets.BROWSER_KEY }}", PAYLOAD: "${{ inputs.payload }}", HOME: /root }
         run: |
           t0=$(date +%s); b() { echo "BOOT $1 +$(( $(date +%s) - t0 ))s"; }
           [ -d node_modules/patchright ] || npm ci --no-audit --no-fund >/dev/null 2>&1 || npm i --no-audit --no-fund >/dev/null 2>&1
           b npm
+          # real Google Chrome FIRST (free; falls back to bundled Chromium): its installer uses apt, and the background screen-tool
+          # install below would otherwise hold the apt lock and make Chrome fail. From the cache when present.
+          if [ -x /opt/google/chrome/chrome ]; then ln -sf /opt/google/chrome/google-chrome /usr/bin/google-chrome-stable 2>/dev/null || true; else timeout 150 npx patchright install chrome >/dev/null 2>&1 || true; fi
+          b chrome
           mkdir -p /opt/alienus-tools
           # screen tools in the background (x11vnc + free cloudflared quick tunnel); cached .debs/binary when present
           ( if ls /opt/alienus-tools/*.deb >/dev/null 2>&1; then dpkg -i /opt/alienus-tools/*.deb >/dev/null 2>&1 || true; fi
@@ -43,8 +47,5 @@ jobs:
             [ -x /opt/alienus-tools/cloudflared ] || (curl -sL -o /opt/alienus-tools/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /opt/alienus-tools/cloudflared)
             ln -sf /opt/alienus-tools/cloudflared /usr/local/bin/cloudflared; echo "BOOT tools +$(( $(date +%s) - t0 ))s" ) &
           command -v xvfb-run >/dev/null || (apt-get update -qq >/dev/null && apt-get install -y -qq xvfb >/dev/null)
-          # real Google Chrome (free; the worker falls back to bundled Chromium if this fails): from the cache when present
-          if [ -x /opt/google/chrome/chrome ]; then ln -sf /opt/google/chrome/google-chrome /usr/bin/google-chrome-stable 2>/dev/null || true; else timeout 150 npx patchright install chrome >/dev/null 2>&1 || true; fi
-          b chrome
           xvfb-run -a -s "-screen 0 1440x900x24" node agent.mjs > /dev/null 2>&1 || true
           echo done

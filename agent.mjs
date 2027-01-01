@@ -584,7 +584,7 @@ async function main() {
       const w = takeoverWanted; takeoverWanted = null;
       const t = await takeover(w.why ?? 'screen', w.mode ?? 'control');
       o2.deadline += t.minutes * 60_000;
-      if (cfg.screen_only) return finish({ type: 'done', success: t.outcome === 'done', summary: t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
+      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
       last = takeoverNote(t);
     }
     steps++;

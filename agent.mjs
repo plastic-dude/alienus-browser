@@ -574,11 +574,12 @@ async function main() {
   if (cfg.health_only) { const exits = await healthReport(cfg.exits); await call('exit_health', { exits }); await call('done', { success: true, summary: `exit health: ${exits.map((x) => `${x.id} ${x.ip ?? x.error}`).join(', ')}`, data: { exits } }); return; }
   // v93 exit pool: start on the exit Alienus ranked best for this site (falls back to the runner's own IP)
   const want = (cfg.exits ?? [])[0];
-  if (want && want !== 'actions-direct' && !(await useExit(want))) cfg.exit = 'actions-direct';
+  let exitErr = null; // v103: a picked exit that didn't come up is said, never silently swapped
+  if (want && want !== 'actions-direct' && !(await useExit(want))) { cfg.exit = 'actions-direct'; exitErr = `${want === 'actions-warp' ? 'WARP' : want === 'actions-tor' ? 'Tor' : want} didn't come up; using the machine's own IP`; }
   if (cfg.exit === 'actions-direct') { cfg.ip = await ipOf('actions-direct'); await call('exit_ip', { exit: 'actions-direct', ip: cfg.ip }); }
   LEDGER = newLedger(cfg.captcha_ledger ?? []);
   if (cfg.takeover) takeoverWanted = cfg.takeover;
-  await stage('exit', { exit: cfg.exit, ip: cfg.ip ?? null }); // v102: real launch stages
+  await stage('exit', { exit: cfg.exit, ip: cfg.ip ?? null, ...(exitErr ? { error: exitErr } : {}) }); // v102: real launch stages
   stage('browser');
   await openBrowser();
   const first = cfg.resume_url || cfg.start_url;

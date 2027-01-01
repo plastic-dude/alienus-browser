@@ -8,7 +8,7 @@ import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
 import { Gestures, baseSize, clampPan } from './touch.js';
 import { snapOrb, orbDodge, menuPlacement } from './orb.js';
-import { bootRows, stallLine, fmtDur } from './stages.js';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=103.1';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);

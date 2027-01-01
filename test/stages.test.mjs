@@ -14,3 +14,7 @@ test('stall line only past the measured p90, never without history', () => {
   assert.equal(stallLine(st, Date.parse(T(130)), { queued: { p50: 5000, p90: 30000 } }), 'Still waiting for GitHub to assign a machine, 2m 10s; usual is under 30s.');
   assert.equal(fmtDur(45000), '45s');
 });
+test('v103 a picked exit that fell back says so next to the IP', () => {
+  const st = { dispatched: new Date(0).toISOString(), exit: new Date(1000).toISOString(), exit_ip: '3.42.157.49', exit_error: "WARP didn't come up; using the machine's own IP" };
+  assert.equal(bootRows(st, 2000)[2].note, "3.42.157.49 · WARP didn't come up; using the machine's own IP");
+});

@@ -16,7 +16,7 @@ export function bootRows(st, now, usual = {}) {
     const state = i < cur ? 'done' : i === cur ? (s === 'live' ? 'done' : 'current') : 'pending';
     const d = a == null ? null : state === 'done' ? (nextAt ?? a) - a : now - a;
     let note = '';
-    if (s === 'exit' && st.exit_ip) note = st.exit_ip;
+    if (s === 'exit') note = [st.exit_ip, st.exit_error].filter(Boolean).join(' · '); // v103: a fallback is said
     if (s === 'queued' && st.run_url) note = 'run';
     rows.push({ stage: s, label: LABEL[s], state, ms: s === 'live' ? null : d, note });
   });

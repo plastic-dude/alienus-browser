@@ -5,10 +5,11 @@ set -u
 want="${1:-all}"
 mkdir -p /tmp/exits && cd /tmp/exits
 if [[ "$want" == warp || "$want" == all ]]; then
-  ( u=$(curl -s https://api.github.com/repos/ViRb3/wgcf/releases/latest | grep -o 'https://[^"]*linux_amd64' | head -1)
-    curl -sL -o wgcf "$u" && chmod +x wgcf
-    curl -sL https://github.com/pufferffish/wireproxy/releases/latest/download/wireproxy_linux_amd64.tar.gz | tar xz wireproxy
-    ./wgcf register --accept-tos >/dev/null 2>&1 && ./wgcf generate >/dev/null 2>&1
+  # v103: pinned release URLs (the unauthenticated GitHub API lookup is rate-limited on shared runner IPs: no wgcf, no WARP)
+  ( curl -sfL --retry 2 -o wgcf https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64 && chmod +x wgcf
+    curl -sfL --retry 2 https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz | tar xz wireproxy
+    for t in 1 2 3; do ./wgcf register --accept-tos >/dev/null 2>&1 && break; sleep $((t * 3)); done
+    ./wgcf generate >/dev/null 2>&1
     { cat wgcf-profile.conf; printf '\n[Socks5]\nBindAddress = 127.0.0.1:40000\n'; } > wp.conf
     sed -i '/^DNS/d' wp.conf; sed -i 's/^\[Interface\]/[Interface]\nDNS = 1.1.1.1/' wp.conf
     nohup ./wireproxy -c wp.conf >/dev/null 2>&1 &

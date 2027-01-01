@@ -82,3 +82,21 @@ button { font: inherit; color: inherit; cursor: pointer; }
 #msg[hidden] { display: none; }
 #kb { position: fixed; opacity: 0; left: 0; top: 0; width: 1px; height: 1px; border: 0; padding: 0; margin: 0; font-size: 16px; pointer-events: none; caret-color: transparent; color: transparent; background: transparent; z-index: -1; }
 #kbSink { position: fixed; left: 0; top: 0; width: 1px; height: 1px; outline: none; pointer-events: none; }
+
+/* v102 real launch stages */
+#boot { position: fixed; inset: 0; z-index: 16; background: var(--bg, #000); color: var(--tg-theme-text-color, #f5f5f5); display: flex; flex-direction: column; justify-content: center; padding: 28px 26px calc(28px + env(safe-area-inset-bottom)); font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+#boot[hidden] { display: none; }
+#bootTitle { font-size: 19px; font-weight: 600; margin-bottom: 14px; font-variant-numeric: tabular-nums; }
+#bootList { list-style: none; margin: 0; padding: 0; }
+#bootList li { display: flex; align-items: baseline; gap: 10px; padding: 5px 0; font-variant-numeric: tabular-nums; }
+#bootList li .i { width: 18px; flex: none; text-align: center; }
+#bootList li .l { flex: 1; }
+#bootList li .t { opacity: .75; font-size: 13px; }
+#bootList li.pending { opacity: .38; }
+#bootList li.current .i { animation: bootPulse 1.1s ease-in-out infinite; }
+#bootList li a { color: var(--tg-theme-link-color, #6ab3f3); font-size: 13px; margin-left: 6px; }
+#bootList li .ip { font-size: 12px; opacity: .7; margin-left: 6px; }
+#bootStall { margin-top: 14px; color: #f5c36b; font-size: 14px; }
+#bootErr { margin-top: 14px; color: #ff7b72; font-size: 14px; white-space: pre-wrap; }
+#bootStall[hidden], #bootErr[hidden] { display: none; }
+@keyframes bootPulse { 50% { opacity: .35; } }

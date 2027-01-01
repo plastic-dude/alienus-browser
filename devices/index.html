@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org; connect-src https://*.supabase.co; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
+<title>Alienus devices</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="devices.css?v=98">
+</head>
+<body>
+<main>
+  <header><h1>📱 Devices</h1><p class="hint">Share photos, files, links and text from your phone or laptop straight to Alienus, and let Alienus put reminders on your iPhone. Each device has its own secret key.</p></header>
+  <section id="listView">
+    <h2>Linked</h2><div id="devs" class="list"></div>
+    <h2>Add a device</h2>
+    <div class="seg" id="plats"><button data-p="iphone" type="button">iPhone</button><button data-p="android" type="button">Android</button><button data-p="windows" type="button">Windows laptop</button></div>
+    <p class="hint" id="ctxLine"></p>
+  </section>
+  <section id="setupView" hidden>
+    <h2 id="setupTitle">Setup</h2>
+    <div class="warnbox">This key is shown <b>only now</b>. Copy it into the shortcut, then close this page. Anyone with it can send things to Alienus (nothing else); revoke it here any time.</div>
+    <h3>Your key</h3><div class="copy"><code id="key"></code><button type="button" data-copy="key">Copy</button></div>
+    <h3>Send to Alienus URL</h3><div class="copy"><code id="inbox"></code><button type="button" data-copy="inbox">Copy</button></div>
+    <div id="more"></div>
+    <div id="steps"></div>
+    <div id="scriptBox" hidden><h3>Send To script</h3><pre id="script"></pre><div class="copy"><button type="button" data-copy="script">Copy script</button></div></div>
+    <button id="doneSetup" class="primary wide" type="button">Done</button>
+  </section>
+  <p id="note" class="note" hidden></p>
+</main>
+<script type="module" src="devices.js?v=98"></script>
+</body>
+</html>

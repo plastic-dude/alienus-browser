@@ -353,9 +353,64 @@ async function act(a) {
 const takeoverNote = (t) => t.outcome === 'done' || t.outcome === 'skip'
   ? (t.before && !t.after ? 'David took the screen and got past the check himself. Carry on with the task from the page you are on now.' : `David had the screen (${t.used ? 'used it' : 'did not use it'}) and tapped ${t.outcome === 'skip' ? 'Skip' : 'Done'}. Look at the page fresh and carry on from where it is now.`)
   : `The live screen closed (${t.outcome}). Carry on from the page as it is now.`;
+// ---------- itch.io: its official app login (api.itch.io) instead of the Cloudflare-walled /login page ----------
+// itch.io puts a Cloudflare managed challenge on /login only (jam pages and joining are not behind it). Its desktop app
+// signs in through api.itch.io/login, which may ask for a Google reCAPTCHA on itch.io/captcha instead. A reCAPTCHA can be
+// passed by our strategies or by David through the live screen; the login then returns the same session cookie.
+let itchTried = false;
+async function itchApiLogin() {
+  itchTried = true;
+  const user = cfg.secrets?.['itch.io_username'], pws = [cfg.secrets?.['itch.io_password'], cfg.secrets?.['itch.io_password_alt']].filter(Boolean);
+  if (!user || !pws.length) return { ok: false, why: 'no saved itch.io login' };
+  const ua = await page.evaluate(() => navigator.userAgent).catch(() => 'Mozilla/5.0');
+  const post = async (path, body) => { try { const r = await fetch(`https://api.itch.io/${path}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': ua }, body: new URLSearchParams(body), signal: AbortSignal.timeout(30000) }); return await r.json(); } catch (e) { return { errors: [`network: ${String(e?.message ?? e).slice(0, 80)}`] }; } };
+  const readToken = () => page.evaluate(() => (window.grecaptcha?.getResponse?.() || document.querySelector('textarea[name="g-recaptcha-response"]')?.value || '')).catch(() => '');
+  let last = '';
+  for (const password of pws) {
+    let r = await post('login', { username: user, password, source: 'desktop' });
+    if (r.recaptcha_needed) {
+      await page.goto(r.recaptcha_url || 'https://itch.io/captcha', { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await sleep(3000);
+      let token = await readToken();
+      if (!token) {
+        const res = await beatCaptcha('recaptcha');
+        token = await readToken();
+        if (!token && res === 'wall') {
+          const sp = spent(LEDGER, challengeKey('itch.io', 'recaptcha'));
+          const t = await takeover('wall', 'control', { attempts: sp });
+          token = await readToken();
+          if (!token) return { ok: false, why: `reCAPTCHA on itch.io not passed (${t.outcome})`, wall: { site: 'itch.io', kind: 'recaptcha', ...sp, takeover: t.outcome } };
+        }
+      }
+      if (!token) return { ok: false, why: 'reCAPTCHA on itch.io not passed' };
+      r = await post('login', { username: user, password, source: 'desktop', recaptcha_response: token });
+    }
+    if (r.totp_needed && r.token) {
+      const code = await askDavid({ kind: 'code', question: 'itch.io wants your two-factor code (from your authenticator app). Reply with the 6 digits.' });
+      if (!code) return { ok: false, why: 'itch.io two-factor code not given' };
+      r = await post('totp/verify', { token: r.token, code: String(code).replace(/\D/g, '') });
+    }
+    if (r.success && r.cookie && typeof r.cookie === 'object') {
+      await ctx.addCookies(Object.entries(r.cookie).map(([name, value]) => ({ name, value: String(value), domain: '.itch.io', path: '/', httpOnly: true, secure: true, sameSite: 'Lax', expires: Math.floor(Date.now() / 1000) + 30 * 86400 })));
+      await page.goto('https://itch.io/dashboard', { waitUntil: 'domcontentloaded' }).catch(() => {});
+      return { ok: true, alt: password !== pws[0] };
+    }
+    last = (r.errors ?? [r.recaptcha_needed ? 'captcha still needed' : 'no session in the reply']).join('; ');
+    if (!/password|incorrect|invalid/i.test(last)) break; // only a wrong password is worth the second password
+  }
+  return { ok: false, why: last || 'login refused', rejected: /password|incorrect|invalid|no user|not found/i.test(last) };
+}
+
 /** A challenge on the page: strategies within the caps, then the wall (one message with Take over). null = carry on. */
 async function handleChallenge(kind, o) {
   const site = siteOfUrl(page.url()), key = challengeKey(site, kind);
+  if (site === 'itch.io' && !itchTried && cfg.secrets?.['itch.io_username'] && /itch\.io\/(login|register)/.test(page.url())) {
+    const li = await itchApiLogin();
+    if (li.ok) return { last: `Signed in to itch.io through its official app login${li.alt ? ' (the second password worked)' : ''} because /login sits behind a Cloudflare check. You ARE signed in now: never open /login again; go straight to what the task needs.` };
+    if (li.rejected) return { finish: { type: 'done', success: false, summary: `itch.io refused the saved login: "${li.why}". The email or password is wrong, or there is no itch.io account with that email. Send /login itch.io <email> <password> with the right ones.`, data: { login: 'rejected' } } };
+    if (li.wall) return { finish: { type: 'done', success: false, waiting: true, wall: li.wall, summary: `waiting for David: itch.io login needs a reCAPTCHA (${li.why})` } };
+    // anything else: fall through to the Cloudflare page itself
+  }
   const r = exhausted(LEDGER, key, kind, cfg.captcha_skip ?? []) ? 'wall' : await beatCaptcha(kind);
   if (r === 'solved') return { last: 'captcha passed' };
   if (r === 'takeover') return { last: null };

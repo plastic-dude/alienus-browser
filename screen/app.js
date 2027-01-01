@@ -559,7 +559,8 @@ async function openScreen(task) {
       await new Promise((r) => setTimeout(r, 3000));
     }
   }
-  boot.st = { ...boot.st, connecting: boot.st.connecting || new Date(Date.now() - boot.off).toISOString() }; boot.authAt = Date.now(); boot.tries = 0; switching = false; bootDraw(); clog('auth', 'got the screen keys');
+  // v103: the keys' answer carries the screen's real start (the same stamp), so the Browser and Screen rows show true durations
+  boot.st = { ...boot.st, screen: boot.st.screen || (sess.started_at && (!boot.st.browser || Date.parse(sess.started_at) >= Date.parse(boot.st.browser)) ? sess.started_at : undefined), connecting: boot.st.connecting || new Date(Date.now() - boot.off).toISOString() }; boot.authAt = Date.now(); boot.tries = 0; switching = false; bootDraw(); clog('auth', 'got the screen keys');
   sess.started = Date.parse(sess.started_at || '') || Date.now(); reconnects = 0;
   mode = sess.mode === 'watch' ? 'watch' : 'control';
   closing = false;

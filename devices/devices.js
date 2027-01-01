@@ -28,7 +28,7 @@ for (const b of document.querySelectorAll('#plats button')) b.addEventListener('
     const j = await post('dev-add', { platform: b.dataset.p });
     $('listView').hidden = true; $('setupView').hidden = false; window.scrollTo(0, 0);
     $('setupTitle').textContent = `Set up ${j.name}`;
-    $('key').textContent = j.key; $('inbox').textContent = j.inbox;
+    $('key').textContent = j.auth || `Bearer ${j.key}`; $('inbox').textContent = j.inbox;
     $('more').innerHTML = j.platform === 'iphone' ? `<h3>Calendar push URL</h3><div class="copy"><code id="ctx">${esc(j.context)}</code><button type="button" data-copy="ctx">Copy</button></div><h3>Reminders-to-iPhone URL</h3><div class="copy"><code id="out">${esc(j.outbox)}</code><button type="button" data-copy="out">Copy</button></div>` : '';
     $('steps').innerHTML = j.steps.map((s) => `<h3>${esc(s.title)}</h3><ol>${s.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`).join('');
     $('scriptBox').hidden = !j.script; if (j.script) $('script').textContent = j.script;

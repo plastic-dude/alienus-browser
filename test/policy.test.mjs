@@ -46,3 +46,8 @@ test('classify: managed Cloudflare page, Turnstile widget, solved widget, normal
   assert.equal(classify({ title: 'Log in', markers: { turnstileEmpty: false } }), null);
   assert.equal(classify({ title: 'Game jams - itch.io', text: 'Browse jams' }), null);
 });
+test('a human turn is remembered across a resume and is not a budget attempt', () => {
+  const k = challengeKey('itch.io', 'turnstile');
+  const led = newLedger([{ key: k, strategy: 'human', ok: false, at: 1 }]);
+  assert.equal(led[k].humanTried, true); assert.equal(led[k].attempts, 0);
+});

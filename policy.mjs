@@ -25,6 +25,7 @@ export function newLedger(seed = []) {
 function entry(led, key, now) { return (led[key] ??= { start: now, attempts: 0, fails: {}, solved: false, walled: false }); }
 export function record(led, key, strategy, ok, now = Date.now()) {
   const e = entry(led, key, now);
+  if (strategy === 'human') { e.humanTried = true; if (ok) e.solved = true; return e; } // David's turn on the live screen: remembered, not a budget attempt
   e.attempts++;
   if (ok) e.solved = true; else e.fails[strategy] = (e.fails[strategy] ?? 0) + 1;
   return e;

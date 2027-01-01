@@ -391,11 +391,13 @@ async function itchApiLogin() {
       r = await post('totp/verify', { token: r.token, code: String(code).replace(/\D/g, '') });
     }
     if (r.success && r.cookie && typeof r.cookie === 'object') {
+      await call('captcha_log', { kind: 'app-login', strategy: 'app-login', ok: true, note: 'itch.io app login: signed in', url: 'https://api.itch.io/login' });
       await ctx.addCookies(Object.entries(r.cookie).map(([name, value]) => ({ name, value: String(value), domain: '.itch.io', path: '/', httpOnly: true, secure: true, sameSite: 'Lax', expires: Math.floor(Date.now() / 1000) + 30 * 86400 })));
       await page.goto('https://itch.io/dashboard', { waitUntil: 'domcontentloaded' }).catch(() => {});
       return { ok: true, alt: password !== pws[0] };
     }
-    last = (r.errors ?? [r.recaptcha_needed ? 'captcha still needed' : 'no session in the reply']).join('; ');
+    last = (r.errors ?? [r.recaptcha_needed ? 'captcha still needed' : `no session in the reply (${Object.keys(r).join(',').slice(0, 80)})`]).join('; ');
+    await call('captcha_log', { kind: 'app-login', strategy: 'app-login', ok: false, note: `itch.io app login: ${last}`.slice(0, 200), url: 'https://api.itch.io/login' });
     if (!/password|incorrect|invalid/i.test(last)) break; // only a wrong password is worth the second password
   }
   return { ok: false, why: last || 'login refused', rejected: /password|incorrect|invalid|no user|not found/i.test(last) };
@@ -415,7 +417,10 @@ async function handleChallenge(kind, o) {
   if (r === 'solved') return { last: 'captcha passed' };
   if (r === 'takeover') return { last: null };
   const sp = spent(LEDGER, key);
+  // David already had the screen on this very check and it still didn't clear: say so honestly, never a second wall message
+  if (LEDGER[key]?.humanTried) return { finish: { type: 'done', success: false, data: { wall: true, site, check: kind, human_tried: true }, summary: `Blocked by the ${kind === 'interstitial' || kind === 'turnstile' ? 'Cloudflare' : kind} check on ${site} even after David's turn on the live screen (${sp.attempts} automatic tries in ${Math.round(sp.seconds / 60)} min before that). This check scores the network, so it does not pass from my cloud browser.` } };
   const t = await takeover('wall', 'control', { attempts: sp });
+  if (LEDGER[key] && t.used) LEDGER[key].humanTried = true;
   o.deadline += t.minutes * 60_000;
   if (t.outcome === 'skip') return { finish: { type: 'done', success: false, summary: `Blocked by the ${kind} check on ${site}; David tapped Skip.` } };
   if (t.outcome !== 'done' && !(t.used && t.before && !t.after)) return { finish: { type: 'done', success: false, waiting: true, wall: { site, kind, ...sp, takeover: t.outcome }, summary: `waiting for David: ${site} blocked me at its ${kind === 'interstitial' || kind === 'turnstile' ? 'Cloudflare' : kind} check after ${sp.attempts} tries in ${Math.round(sp.seconds / 60)} min; Take over or /session ${site}` } };

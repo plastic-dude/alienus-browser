@@ -368,6 +368,10 @@ async function itchApiLogin() {
   let last = '';
   for (const password of pws) {
     let r = await post('login', { username: user, password, source: 'desktop' });
+    // Tested 2027-01-01 from GitHub Actions: itch.io always asks for its reCAPTCHA here, and even a solved one is refused
+    // ("Please correctly complete the human verification"); itch's own app dropped this path for OAuth. So one call only:
+    // it works when itch.io doesn't ask (less-flagged networks), and otherwise we don't burn a captcha loop on it.
+    if (r.recaptcha_needed && !cfg.itch_recaptcha) { await call('captcha_log', { kind: 'app-login', strategy: 'app-login', ok: false, note: 'itch.io app login wants a reCAPTCHA (refused even when solved)', url: 'https://api.itch.io/login' }); return { ok: false, why: 'app login needs a captcha' }; }
     if (r.recaptcha_needed) {
       await page.goto(r.recaptcha_url || 'https://itch.io/captcha', { waitUntil: 'domcontentloaded' }).catch(() => {});
       await sleep(3000);

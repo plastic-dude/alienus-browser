@@ -25,7 +25,8 @@
   body.land #status { opacity: .75; }
   #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bg); z-index: 7; }
   #msg[hidden] { display: none; }
-  #kb { position: fixed; opacity: 0; left: 0; top: 0; width: 1px; height: 1px; border: 0; padding: 0; font-size: 16px; }
+  #kb { position: fixed; opacity: 0; left: 0; top: 0; width: 1px; height: 1px; border: 0; padding: 0; margin: 0; font-size: 16px; pointer-events: none; caret-color: transparent; color: transparent; background: transparent; z-index: -1; }
+  #kbSink { position: fixed; left: 0; top: 0; width: 1px; height: 1px; outline: none; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -35,7 +36,8 @@
 <div id="status">Connecting…</div>
 <div id="hint" hidden>↻ Turn your phone sideways for a bigger screen</div>
 <div id="msg">Opening Alienus's screen…</div>
-<input id="kb" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="text" enterkeyhint="send" aria-label="keyboard">
+<div id="kbSink" tabindex="-1" aria-hidden="true"></div>
+<input id="kb" readonly tabindex="-1" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="text" enterkeyhint="send" aria-label="keyboard">
 <div id="bar">
   <button id="kbBtn" type="button" aria-pressed="false">⌨️ Keyboard</button>
   <button id="ptrBtn" type="button" aria-pressed="false" title="Touch: tap where you want. Cursor: drag moves a pointer, tap clicks.">👆 Touch</button>

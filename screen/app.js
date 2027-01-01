@@ -40,7 +40,7 @@ function connect() {
   const pw = sess.full || sess.view;
   status(mode === 'watch' ? 'Watching · connecting…' : 'Connecting…');
   rfb = new RFB($('screen'), sess.wss, { credentials: { password: pw }, shared: true });
-  rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
+  rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
   rfb.addEventListener('connect', () => { switching = false; show(''); tick(); layout(); waitFb(); });
   rfb.addEventListener('disconnect', (e) => { if (closing || switching) return; status('Disconnected'); show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…'); if (!e.detail?.clean) setTimeout(() => { if (!closing && Date.now() < sess.expires) connect(); }, 2500); });
   rfb.addEventListener('securityfailure', () => { show('This screen link is no longer valid.'); });
@@ -101,19 +101,69 @@ kb.addEventListener('beforeinput', (e) => {
   else if (e.inputType === 'insertLineBreak') { e.preventDefault(); send(KeyTable.XK_Return); }
 });
 kb.addEventListener('input', () => { const v = kb.value; if (v.startsWith(SENTINEL)) for (const ch of v.slice(SENTINEL.length)) sendChar(ch); else if (v.length < SENTINEL.length) send(KeyTable.XK_BackSpace); resetKb(); });
-// v92: the Keyboard button toggles; a tap outside the screen (or on the dark edges) also puts the keyboard away
+// v92.2: the Keyboard button toggles. iOS inside Telegram ignored a plain blur() (David's real iPhone, 2027-01-01), so
+// hiding uses every mechanism at once: Telegram's own WebApp.hideKeyboard() (Bot API 9.1+), then readOnly + blur, blur
+// of whatever is focused, focus moved to a non-input sink, and a one-frame display:none of the input. The button's state
+// follows the REAL keyboard (visualViewport shrink), not our guess, so it stays right if iOS brings the keyboard back.
+const sink = $('kbSink');
+let wantKb = false, guardUntil = 0, vvBase = 0, vvW = 0, reHid = 0;
 const kbOpen = () => document.activeElement === kb;
-const kbLabel = () => { const on = kbOpen(); $('kbBtn').classList.toggle('on', on); $('kbBtn').setAttribute('aria-pressed', String(on)); $('kbBtn').textContent = on ? '⌨️ Hide keyboard' : '⌨️ Keyboard'; };
-function hideKb() { if (kbOpen()) kb.blur(); kbLabel(); }
+function vvShrink() { // how much shorter the visible area is than the tallest we've seen at this width
+  const vv = window.visualViewport; if (!vv) return 0;
+  if (Math.abs(vv.width - vvW) > 40) { vvW = vv.width; vvBase = 0; } // rotated: learn the full height again
+  vvBase = Math.max(vvBase, vv.height);
+  return Math.max(0, vvBase - vv.height);
+}
+// keyboard really on screen: the visual viewport shrank by more than a toolbar; without visualViewport, fall back to focus
+const kbShown = () => window.visualViewport ? vvShrink() > 120 : kbOpen();
+const kbLabel = () => { const on = kbShown(); $('kbBtn').classList.toggle('on', on); $('kbBtn').setAttribute('aria-pressed', String(on)); $('kbBtn').textContent = on ? '⌨️ Hide keyboard' : '⌨️ Keyboard'; };
+const tgHideKb = () => { try { if (tg?.hideKeyboard && tg.isVersionAtLeast?.('9.1')) { tg.hideKeyboard(); return true; } } catch { /* old client */ } return false; };
+function hideKb() {
+  wantKb = false; guardUntil = Date.now() + 1500;
+  tgHideKb();                                                   // 1. Telegram's native call (iOS/Android clients 9.1+)
+  kb.readOnly = true; kb.blur();                                // 2a. a read-only field can't hold the keyboard
+  try { document.activeElement?.blur?.(); } catch { /* none */ } // 2b. whatever else has focus
+  try { rfb?.blur(); } catch { /* not connected */ }            //     noVNC's canvas (it has no text input of its own)
+  try { sink.focus({ preventScroll: true }); } catch { /* old engine */ } // 2c. focus parks on a non-input element
+  kb.style.display = 'none';                                    // 2d. a removed field drops the keyboard on iOS
+  requestAnimationFrame(() => setTimeout(() => { kb.style.display = ''; kbLabel(); }, 60));
+  kbLabel(); setTimeout(kbLabel, 350); setTimeout(kbLabel, 800);
+}
+function showKb() {
+  if (mode === 'watch') return;
+  wantKb = true; reHid = 0;
+  kb.style.display = ''; kb.readOnly = false; resetKb();
+  kb.focus({ preventScroll: true }); // inside the tap's own handler, or iOS won't raise the keyboard
+  setTimeout(kbLabel, 350); setTimeout(kbLabel, 800);
+}
+// nothing may take the keyboard back unless David asked for it: not iOS re-focusing the field, not the canvas, not noVNC
+document.addEventListener('focusin', (e) => {
+  const t = e.target;
+  if (wantKb && t === kb) return;
+  if (t === kb || /^(INPUT|TEXTAREA|SELECT)$/.test(t?.tagName ?? '') || t?.isContentEditable || (Date.now() < guardUntil && t !== sink)) {
+    try { t.blur?.(); } catch { /* gone */ } kb.readOnly = true; if (Date.now() < guardUntil) tgHideKb(); kbLabel();
+  }
+}, true);
 kb.addEventListener('focus', kbLabel); kb.addEventListener('blur', () => setTimeout(kbLabel, 0));
 $('kbBtn').addEventListener('pointerdown', (e) => e.preventDefault()); // keep focus where it is until the click decides
-$('kbBtn').addEventListener('click', () => { haptic(); if (kbOpen()) hideKb(); else { if (mode === 'watch') return; resetKb(); kb.focus({ preventScroll: true }); kbLabel(); } });
+$('kbBtn').addEventListener('click', () => { haptic(); if (kbShown() || kbOpen() || wantKb) hideKb(); else showKb(); });
+// the real keyboard drives the button; if iOS re-opens it when nobody asked, put it away again (at most twice in a row)
+function kbSync() {
+  const shown = kbShown();
+  if (shown && !wantKb && !kbOpen() && reHid < 2) { reHid++; hideKb(); return; }
+  if (!shown && !wantKb) reHid = 0;
+  if (!shown && wantKb && !kbOpen()) wantKb = false; // dismissed with iOS's own "done"/swipe
+  kbLabel();
+}
+window.visualViewport?.addEventListener('resize', kbSync);
+try { tg?.onEvent?.('viewportChanged', kbSync); } catch { /* old client */ }
 document.addEventListener('touchstart', (e) => {
-  if (!kbOpen() || e.target.closest?.('#bar')) return;
+  if (!(kbShown() || kbOpen()) || e.target.closest?.('#bar')) return;
   const t = e.touches[0], c = canvasRect();
   const onScreen = c && t.clientX >= c.left && t.clientX <= c.right && t.clientY >= c.top && t.clientY <= c.bottom && e.target.closest?.('#wrap');
   if (!onScreen) { e.preventDefault(); e.stopPropagation(); hideKb(); }
 }, { capture: true, passive: false });
+kb.readOnly = true; kbLabel();
 
 // ---- v92 view: fit width / fill height, pinch-zoom and pan; toolbar-aware layout that follows the iOS keyboard ----
 const wrap = $('wrap'), scr = $('screen'), cursorEl = $('cursor');

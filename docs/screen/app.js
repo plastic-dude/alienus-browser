@@ -6,9 +6,10 @@
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
-import { Gestures, baseSize, clampPan } from './touch.js';
-import { snapOrb, orbDodge, menuPlacement } from './orb.js';
-import { bootRows, stallLine, fmtDur } from './stages.js?v=103.1';
+import { Gestures, baseSize, clampPan } from './touch.js?v=103.3';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=103.3';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=103.3';
+const VER = '103.3'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -113,7 +114,7 @@ async function moveTo(id) {
   await switchTo(id);
   if (keepMode === 'watch' && mode !== 'watch') setMode('watch');
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && sess) ping(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && sess) ping(); if (boot.on) clog(document.hidden ? 'hidden' : 'visible', `during start, ${fmtDur(Date.now() - boot.t0)}`); }); // v103.3: iOS pauses the app while he's away (14:16-14:23 gap)
 async function done(action = 'done') {
   if (closing || !sess) return;
   closing = true; haptic('success');
@@ -548,6 +549,7 @@ function bootFail(text, code) {
 }
 async function openScreen(task) {
   bootShow(task);
+  clog('open', `v${VER}`);
   let netFails = 0;
   for (;;) {
     try {

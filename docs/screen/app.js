@@ -54,7 +54,7 @@ function connect() {
   connectedWith = sess.full ? 'full' : 'view';
   rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
-  rfb.addEventListener('connect', () => { switching = false; show(''); bootLive(); chipShow(3000); layout(); waitFb(); });
+  rfb.addEventListener('connect', () => { switching = false; reconnects = 0; show(''); bootLive(); chipShow(3000); layout(); waitFb(); });
   rfb.addEventListener('disconnect', async (e) => {
     if (boot.on) { // v102 root-cause fix: a fresh quick tunnel often refuses the first handshakes for a few seconds. Retry (this used to stop for good: the launcher path left switching=true, so the first refusal was never retried)
       boot.tries = (boot.tries ?? 0) + 1;
@@ -64,8 +64,12 @@ function connect() {
     }
     if (closing || switching) return;
     if (await followMove()) return; // v99: the desktop moved to a fresh machine
-    show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…');
-    if (!e.detail?.clean && reconnects++ < 20) setTimeout(() => { if (!closing && sess) connect(); }, Math.min(15000, 2500 * reconnects));
+    // v103: noVNC calls a dropped socket "clean" too (a tunnel or network reset mid-session), so the server decides:
+    // while it still says the screen is open, reconnect; only a screen the machine really closed says "closed"
+    const drop = !e.detail?.clean || lastOpen;
+    if (drop) clog('ws_drop', `${e.detail?.clean ? 'clean' : 'unclean'} close while open, reconnect ${reconnects + 1}`);
+    show(drop ? 'Lost the connection. Reconnecting…' : 'The screen closed.');
+    if (drop && reconnects++ < 20) setTimeout(() => { if (!closing && sess) connect(); }, Math.min(15000, 2500 * reconnects));
   });
   rfb.addEventListener('securityfailure', (e) => { clog('securityfailure', String(e.detail?.reason ?? e.detail?.status ?? '')); if (boot.on) bootFail('The screen refused the key (security failure).', 'securityfailure'); else show('This screen link is no longer valid.'); });
 }
@@ -96,9 +100,11 @@ async function ping() {
   catch { /* the disconnect handler and the next ping cover it */ }
   pingT = setTimeout(ping, document.hidden ? 60000 : 20000);
 }
+let lastOpen = false; // v103: what the server said about this screen on the last check (open = the machine still serves it)
 async function followMove() {
   if (!sess) return false;
-  try { const j = await post('screen-ping', { task: sess.task }); if (j.moved_to) { moveTo(j.moved_to); return true; } } catch (e) { /* 404 carries moved_to too */ }
+  lastOpen = false;
+  try { const j = await post('screen-ping', { task: sess.task }); if (j.moved_to) { moveTo(j.moved_to); return true; } lastOpen = j.state === 'open'; } catch (e) { lastOpen = e instanceof TypeError; /* fetch's network error (can't reach Alienus): keep trying; any real answer from the server decides */ }
   return false;
 }
 async function moveTo(id) {

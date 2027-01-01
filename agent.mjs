@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import { chromium } from 'patchright';
 import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
 import { SESSION_MAX_MS, startTakeover } from './takeover.mjs';
+import { ensureExit, healthReport, ipOf, proxyFor, tzOf, untried } from './exits.mjs';
 
 const log = (...a) => { if (process.env.BW_DEBUG) console.log(...a); }; // public logs: silent unless debugging locally
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -52,7 +53,7 @@ async function openBrowser(fresh = false) {
   if (ctx) await ctx.close().catch(() => {});
   const dir = `/tmp/bw-profile-${process.pid}-${fresh ? Date.now() : 'main'}`;
   const pu = process.env.BW_LOCAL_PROXY ? (process.env.HTTPS_PROXY || process.env.https_proxy) : ''; // local tests behind a proxy only
-  const proxy = pu ? (() => { const u = new URL(pu); return { server: `${u.protocol}//${u.host}`, username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) }; })() : undefined;
+  const proxy = pu ? (() => { const u = new URL(pu); return { server: `${u.protocol}//${u.host}`, username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) }; })() : proxyFor(cfg.exit); // v93: the exit this run uses
   // Real Google Chrome when the workflow installed it (Patchright's advice for the least detectable setup), else the bundled
   // Chromium. No custom user agent: the browser's own UA, with a timezone that matches the machine's IP and one locale.
   const opts = { proxy, headless: false, viewport: null, // a real window size (xvfb screen), no headless tells
@@ -240,7 +241,7 @@ async function beatCaptcha(kind) {
   const site = siteOfUrl(page.url()), key = challengeKey(site, kind);
   const skip = cfg.captcha_skip ?? [];
   if (cfg.captcha_wall_fast) for (const s of ['checkbox', 'vision', 'reload', 'fresh-profile', 'audio']) if (!skip.includes(s)) skip.push(s); // the brain: nothing but a human ever passed here
-  const logIt = async (strategy, ok, note = '') => { record(LEDGER, key, strategy, ok); noteServer(await call('captcha_log', { kind, strategy, ok, note: String(note).slice(0, 200), url: page.url(), engine: cfg.engine })); };
+  const logIt = async (strategy, ok, note = '') => { record(LEDGER, key, strategy, ok); noteServer(await call('captcha_log', { kind, strategy, ok, note: String(note).slice(0, 200), url: page.url(), engine: cfg.engine, exit: cfg.exit, ip: cfg.ip })); };
   while (true) {
     if (takeoverWanted) return 'takeover';
     const s = nextStrategy(LEDGER, key, kind, skip);
@@ -407,6 +408,37 @@ async function itchApiLogin() {
   return { ok: false, why: last || 'login refused', rejected: /password|incorrect|invalid|no user|not found/i.test(last) };
 }
 
+// ---------- v93 exit pool: swing the browser to another network exit on a wall ----------
+const EXIT_TRIED = {}; // challenge key -> exits already tried on it
+async function useExit(id) {
+  if (id !== 'actions-direct' && !(await ensureExit(id))) return false;
+  cfg.exit = id; cfg.ip = await ipOf(id); cfg.tz = (await tzOf(id)) || cfg.tz;
+  await call('exit_ip', { exit: id, ip: cfg.ip });
+  return true;
+}
+/** Each untried exit once (max 2 switches, ~1.5 min each at most). Logged as captcha_log strategy exit:<id>; Alienus learns per site. */
+async function switchExits(kind, key) {
+  const tried = (EXIT_TRIED[key] ??= [cfg.exit]);
+  for (const id of untried(cfg.exits, tried).slice(0, 2)) {
+    tried.push(id);
+    const u = page.url(), prev = cfg.exit;
+    if (!(await useExit(id))) { await call('captcha_log', { kind, strategy: `exit:${id}`, ok: false, note: 'exit did not come up', url: u, engine: cfg.engine, exit: id, ip: null }); continue; }
+    let ok = false, note = '';
+    try {
+      await openBrowser(); await page.goto(u, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const k = await captchaNow();
+      ok = !k || await waitAutoPass(k, 25_000);
+      if (!ok && k) { const re = k.startsWith('recaptcha') ? /recaptcha\/(api2|enterprise)\/anchor/ : k === 'hcaptcha' ? /hcaptcha\.com.*(checkbox|frame=checkbox)/ : /challenges\.cloudflare\.com/;
+        const sel = k.startsWith('recaptcha') ? '#recaptcha-anchor' : k === 'hcaptcha' ? '#checkbox' : 'input[type=checkbox], label';
+        if (await clickInFrame(re, sel)) ok = await waitAutoPass(k, 12_000); }
+    } catch (e) { note = String(e?.message ?? e).split('\n')[0].slice(0, 120); }
+    noteServer(await call('captcha_log', { kind, strategy: `exit:${id}`, ok, note, url: page.url(), engine: cfg.engine, exit: id, ip: cfg.ip }));
+    if (ok) return true;
+    log('exit failed', id, 'was', prev);
+  }
+  return false;
+}
+
 /** A challenge on the page: strategies within the caps, then the wall (one message with Take over). null = carry on. */
 async function handleChallenge(kind, o) {
   const site = siteOfUrl(page.url()), key = challengeKey(site, kind);
@@ -423,6 +455,8 @@ async function handleChallenge(kind, o) {
   const sp = spent(LEDGER, key);
   // David already had the screen on this very check and it still didn't clear: say so honestly, never a second wall message
   if (LEDGER[key]?.humanTried) return { finish: { type: 'done', success: false, data: { wall: true, site, check: kind, human_tried: true }, summary: `Blocked by the ${kind === 'interstitial' || kind === 'turnstile' ? 'Cloudflare' : kind} check on ${site} even after David's turn on the live screen (${sp.attempts} automatic tries in ${Math.round(sp.seconds / 60)} min before that). This check scores the network, so it does not pass from my cloud browser.` } };
+  // v93 exit pool: before bothering David, try each untried exit once (best first for this site, as Alienus ranked them)
+  if (await switchExits(kind, key)) return { last: `The ${site} check passed after I moved my browser to another network exit (${cfg.exit}). Carry on with the task from this page.` };
   const t = await takeover('wall', 'control', { attempts: sp });
   if (LEDGER[key] && t.used) LEDGER[key].humanTried = true;
   o.deadline += t.minutes * 60_000;
@@ -433,7 +467,13 @@ async function handleChallenge(kind, o) {
 async function main() {
   const init = await call('init', {});
   if (init.stop || init.error) return;
-  cfg = { ...init, tz: await geo() };
+  cfg = { ...init, tz: await geo(), exit: 'actions-direct', ip: null };
+  // v93 daily exit health: report every browser exit's IP, browse nothing
+  if (cfg.health_only) { const exits = await healthReport(cfg.exits); await call('exit_health', { exits }); await call('done', { success: true, summary: `exit health: ${exits.map((x) => `${x.id} ${x.ip ?? x.error}`).join(', ')}`, data: { exits } }); return; }
+  // v93 exit pool: start on the exit Alienus ranked best for this site (falls back to the runner's own IP)
+  const want = (cfg.exits ?? [])[0];
+  if (want && want !== 'actions-direct' && !(await useExit(want))) cfg.exit = 'actions-direct';
+  if (cfg.exit === 'actions-direct') { cfg.ip = await ipOf('actions-direct'); await call('exit_ip', { exit: 'actions-direct', ip: cfg.ip }); }
   LEDGER = newLedger(cfg.captcha_ledger ?? []);
   if (cfg.takeover) takeoverWanted = cfg.takeover;
   await openBrowser();

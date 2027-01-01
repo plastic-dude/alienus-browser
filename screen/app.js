@@ -8,6 +8,7 @@ import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
 import { Gestures, baseSize, clampPan } from './touch.js';
 import { snapOrb, orbDodge, menuPlacement } from './orb.js';
+import { bootRows, stallLine, fmtDur } from './stages.js';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -53,14 +54,20 @@ function connect() {
   connectedWith = sess.full ? 'full' : 'view';
   rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
-  rfb.addEventListener('connect', () => { switching = false; show(''); chipShow(3000); layout(); waitFb(); });
+  rfb.addEventListener('connect', () => { switching = false; show(''); bootLive(); chipShow(3000); layout(); waitFb(); });
   rfb.addEventListener('disconnect', async (e) => {
+    if (boot.on) { // v102 root-cause fix: a fresh quick tunnel often refuses the first handshakes for a few seconds. Retry (this used to stop for good: the launcher path left switching=true, so the first refusal was never retried)
+      boot.tries = (boot.tries ?? 0) + 1;
+      const since = Date.now() - (boot.authAt || Date.now());
+      if (since < 45000) { if (boot.tries === 1 || boot.tries % 5 === 0) clog('ws_retry', `try ${boot.tries} after ${fmtDur(since)}`); $('bootStall').hidden = false; $('bootStall').textContent = `The screen's tunnel isn't answering yet (try ${boot.tries}, ${fmtDur(since)}); retrying…`; setTimeout(() => { if (boot.on && sess) connect(); }, Math.min(3000, 800 + 400 * boot.tries)); return; }
+      bootFail(`Couldn't reach the screen from this phone after ${boot.tries} tries in ${fmtDur(since)} (the connection ${e.detail?.clean ? 'was closed' : 'failed'} before the first picture).`, `ws ${e.detail?.clean ? 'clean' : 'failed'} x${boot.tries}`); return;
+    }
     if (closing || switching) return;
     if (await followMove()) return; // v99: the desktop moved to a fresh machine
     show(e.detail?.clean ? 'The screen closed.' : 'Lost the connection. Reconnecting…');
     if (!e.detail?.clean && reconnects++ < 20) setTimeout(() => { if (!closing && sess) connect(); }, Math.min(15000, 2500 * reconnects));
   });
-  rfb.addEventListener('securityfailure', () => { show('This screen link is no longer valid.'); });
+  rfb.addEventListener('securityfailure', (e) => { clog('securityfailure', String(e.detail?.reason ?? e.detail?.status ?? '')); if (boot.on) bootFail('The screen refused the key (security failure).', 'securityfailure'); else show('This screen link is no longer valid.'); });
 }
 // ---------- the 18px chip: time on Alienus Computer, counting UP (v99: no countdown, no limit) ----------
 let chipT = null, tickT = null, reconnects = 0, lastInput = Date.now(), pingT = null;
@@ -490,34 +497,83 @@ function onSettings() {
 }
 try { tg?.BackButton?.onClick?.(onBack); tg?.SettingsButton?.onClick?.(onSettings); tg?.onEvent?.('settingsButtonClicked', onSettings); } catch { /* old client */ }
 
-// ---------- open one screen (the browser may still be booting) ----------
+// ---------- open one screen: v102 real stages (every line is an event the machine, GitHub or this phone reported) ----------
+const boot = { on: false, task: null, st: {}, off: 0, usual: {}, t0: 0, timer: null, live: null };
+function clog(event, detail = '') { if (!boot.task && !sess?.task) return; post('screen-log', { task: boot.task || sess?.task, event, detail: String(detail).slice(0, 200), ua: navigator.userAgent.slice(0, 80) }).catch(() => {}); }
+window.addEventListener('error', (e) => clog('pageerror', `${e.message} @${String(e.filename || '').split('/').pop()}:${e.lineno}`));
+window.addEventListener('unhandledrejection', (e) => clog('rejection', String(e.reason?.message ?? e.reason)));
+function bootDraw() {
+  if (!boot.on) return;
+  const now = Date.now() - boot.off; // server clock
+  const st = { ...boot.st, ...(boot.live ? { live: boot.live } : {}) };
+  const total = Date.now() - boot.t0;
+  $('bootTitle').textContent = boot.live ? `Live after ${fmtDur(total)}` : `Starting your desktop… (${fmtDur(total)})`;
+  $('bootList').innerHTML = bootRows(st, now, boot.usual).map((r) => {
+    const icon = r.state === 'done' ? '✓' : r.state === 'current' ? '●' : '○';
+    const t = r.ms == null ? '' : r.state === 'current' ? `${fmtDur(r.ms)}…` : fmtDur(r.ms);
+    const extra = r.note === 'run' ? ` <a href="#" data-run="1">GitHub run ↗</a>` : r.note ? ` <span class="ip">${esc(r.note)}</span>` : '';
+    return `<li class="${r.state}"><span class="i">${icon}</span><span class="l">${esc(r.label)}${extra}</span><span class="t">${t}</span></li>`;
+  }).join('');
+  const stall = boot.live ? null : stallLine(st, now, boot.usual);
+  $('bootStall').hidden = !stall; if (stall) $('bootStall').textContent = stall;
+}
+$('bootList').addEventListener('click', (e) => { const a = e.target.closest('a[data-run]'); if (!a) return; e.preventDefault(); const u = boot.st.run_url; if (!u) return; try { tg?.openLink ? tg.openLink(u) : window.open(u, '_blank'); } catch { window.open(u, '_blank'); } });
+function bootShow(task) {
+  Object.assign(boot, { on: true, task, st: {}, off: 0, usual: {}, t0: Date.now(), live: null });
+  show(''); $('boot').hidden = false; $('bootErr').hidden = true; $('bootStall').hidden = true; $('bootList').innerHTML = '';
+  clearInterval(boot.timer); boot.timer = setInterval(bootDraw, 1000); bootDraw();
+}
+function bootTake(j) {
+  if (j.stages) boot.st = j.stages;
+  if (j.now) boot.off = Date.now() - Date.parse(j.now);
+  if (j.usual) boot.usual = j.usual;
+  bootDraw();
+}
+function bootLive() {
+  if (!boot.on) { if (!$('boot').hidden) { $('boot').hidden = true; clog('live', 'late, after a timeout message'); } return; }
+  boot.live = new Date(Date.now() - boot.off).toISOString(); bootDraw(); clog('live', `after ${fmtDur(Date.now() - boot.t0)}`);
+  setTimeout(() => { boot.on = false; clearInterval(boot.timer); $('boot').hidden = true; }, 700);
+}
+function bootFail(text, code) {
+  haptic('error'); clearInterval(boot.timer); bootDraw(); boot.on = false;
+  $('bootErr').hidden = false; $('bootErr').textContent = `${text}\nClose this and tap Launch again, or /browsers.`;
+  $('bootTitle').textContent = `Didn't start (${fmtDur(Date.now() - boot.t0)})`;
+  clog('failed', code || text);
+}
 async function openScreen(task) {
-  const t0 = Date.now();
-  show('Starting the browser…');
-  for (let i = 0; ; i++) {
+  bootShow(task);
+  let netFails = 0;
+  for (;;) {
     try {
-      sess = await post('screen-auth', { task: task || '' });
-      if (!sess?.booting) break;
-      show(`Alienus is starting the browser${i > 3 ? ' (cloud machines take about a minute)' : ''}. This connects by itself.`);
-      await new Promise((r) => setTimeout(r, Math.min(Number(sess.retry_ms) || 3000, 8000)));
+      const j = await post('screen-auth', { task: task || '' });
+      netFails = 0;
+      if (j?.moved_to && !j.booting && !j.wss) { task = j.moved_to; boot.task = task; continue; }
+      bootTake(j);
+      if (!j?.booting) { sess = j; break; }
+      await new Promise((r) => setTimeout(r, Math.min(Number(j.retry_ms) || 2000, 5000)));
     } catch (e) {
       const transient = /failed to fetch|network|load failed|error 5\d\d/i.test(String(e.message));
-      if (!transient || Date.now() - t0 > 240000) { haptic('error'); sess = null; show(`Can't open the screen: ${e.message}`); return; }
+      if (!transient) { sess = null; bootFail(`Couldn't start: ${e.message}.`, e.message); return; }
+      if (++netFails === 3) clog('network', e.message);
+      $('bootStall').hidden = false; $('bootStall').textContent = `This phone can't reach Alienus right now (${e.message}); retrying…`;
       await new Promise((r) => setTimeout(r, 3000));
     }
-    if (Date.now() - t0 > 240000) { haptic('error'); sess = null; show('The browser did not come up in 4 minutes. Close this and try again.'); return; }
   }
+  boot.st = { ...boot.st, connecting: boot.st.connecting || new Date(Date.now() - boot.off).toISOString() }; boot.authAt = Date.now(); boot.tries = 0; switching = false; bootDraw(); clog('auth', 'got the screen keys');
   sess.started = Date.parse(sess.started_at || '') || Date.now(); reconnects = 0;
   mode = sess.mode === 'watch' ? 'watch' : 'control';
   closing = false;
-  $('orb').hidden = false; placeOrb(orbPos, false); wakeOrb();
-  headerButtons(); labelMode(); ptrLabel(); fitLabel();
-  layout(); tick(); chipShow(3000); haptic('medium'); ping();
+  try {
+    $('orb').hidden = false; placeOrb(orbPos, false); wakeOrb();
+    headerButtons(); labelMode(); ptrLabel(); fitLabel();
+    layout(); tick(); chipShow(3000); haptic('medium'); ping();
+  } catch (e) { clog('ui', e.message); } // v102: a UI hiccup must never stop the connection
   // v95: say honestly when the pick couldn't be honoured (a browser that didn't start, a server that didn't come up)
   const r = sess.ran, a = r?.asked;
   if (r?.engine_error) toast(r.engine_error, 6000);
   else if (a && r?.exit && a.exit !== r.exit) toast(`${exitName(a.exit)} didn't come up, so this runs on ${exitName(r.exit)}${r.ip ? ` (${r.ip})` : ''}.`, 6000);
-  connect();
+  try { connect(); } catch (e) { bootFail(`The viewer couldn't start on this phone: ${e.message}`, `connect ${e.message}`); }
+  setTimeout(() => { if (boot.on && !boot.live) bootFail(`Got the screen keys, but this phone did not reach the screen within 60 s (${boot.tries ?? 0} tries).`, 'ws timeout'); }, 60000);
 }
 async function start() {
   if (tg) {

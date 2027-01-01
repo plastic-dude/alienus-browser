@@ -1,9 +1,11 @@
 name: agent
-run-name: task
+# v102: the run is named after its task so Alienus can link David to it while it starts ("Queued" stage).
+run-name: ${{ inputs.task && format('task {0}', inputs.task) || 'task' }}
 on:
   workflow_dispatch:
     inputs:
       payload: { required: true, type: string }
+      task: { required: false, type: string, default: "" }
 permissions: { contents: read }
 jobs:
   run:
@@ -11,18 +13,38 @@ jobs:
     # v99: GitHub's hosted-runner maximum (6 h per job). A task still stops itself at ~45 min of work; David's desktop stays
     # open while he uses it and moves itself to a fresh runner at ~5 h 20 min (same profile, tabs, URLs).
     timeout-minutes: 360
+    # The Playwright image already contains Chromium, Firefox and WebKit (nothing is downloaded per job for them).
     container: mcr.microsoft.com/playwright:v1.66.1-noble
     steps:
       - uses: actions/checkout@v4
+      # v102 boot weight: node_modules, Google Chrome and the screen tools come from the cache instead of being installed
+      # on every run (WARP and Tor are only set up when that exit is picked, by exits.mjs).
+      - name: cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            /opt/google/chrome
+            /opt/alienus-tools
+          key: boot-v1-${{ hashFiles('package-lock.json') }}-chrome-2027w01
+          restore-keys: boot-v1-${{ hashFiles('package-lock.json') }}-
       - name: run
         env: { BROWSER_KEY: "${{ secrets.BROWSER_KEY }}", PAYLOAD: "${{ inputs.payload }}", HOME: /root }
         run: |
-          npm ci --no-audit --no-fund >/dev/null 2>&1 || npm i --no-audit --no-fund >/dev/null 2>&1
+          t0=$(date +%s); b() { echo "BOOT $1 +$(( $(date +%s) - t0 ))s"; }
+          [ -d node_modules/patchright ] || npm ci --no-audit --no-fund >/dev/null 2>&1 || npm i --no-audit --no-fund >/dev/null 2>&1
+          b npm
+          mkdir -p /opt/alienus-tools
+          # screen tools in the background (x11vnc + free cloudflared quick tunnel); cached .debs/binary when present
+          ( if ls /opt/alienus-tools/*.deb >/dev/null 2>&1; then dpkg -i /opt/alienus-tools/*.deb >/dev/null 2>&1 || true; fi
+            command -v x11vnc >/dev/null || (apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq x11vnc >/dev/null 2>&1 \
+              && (cd /opt/alienus-tools && apt-get download x11vnc x11vnc-data libvncserver1 libvncclient1 >/dev/null 2>&1 || true))
+            [ -x /opt/alienus-tools/cloudflared ] || (curl -sL -o /opt/alienus-tools/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /opt/alienus-tools/cloudflared)
+            ln -sf /opt/alienus-tools/cloudflared /usr/local/bin/cloudflared; echo "BOOT tools +$(( $(date +%s) - t0 ))s" ) &
           command -v xvfb-run >/dev/null || (apt-get update -qq >/dev/null && apt-get install -y -qq xvfb >/dev/null)
-          # real Google Chrome (free; the worker falls back to bundled Chromium if this fails)
-          timeout 150 npx patchright install chrome >/dev/null 2>&1 || true
-          # live-takeover tools, in the background so the task starts at once (x11vnc + free cloudflared quick tunnel)
-          ( (apt-get install -y -qq x11vnc >/dev/null 2>&1 || (apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq x11vnc >/dev/null 2>&1)); \
-            curl -sL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared ) >/dev/null 2>&1 &
+          # real Google Chrome (free; the worker falls back to bundled Chromium if this fails): from the cache when present
+          if [ -x /opt/google/chrome/chrome ]; then ln -sf /opt/google/chrome/google-chrome /usr/bin/google-chrome-stable 2>/dev/null || true; else timeout 150 npx patchright install chrome >/dev/null 2>&1 || true; fi
+          b chrome
           xvfb-run -a -s "-screen 0 1440x900x24" node agent.mjs > /dev/null 2>&1 || true
           echo done

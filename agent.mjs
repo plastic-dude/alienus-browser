@@ -44,6 +44,12 @@ export async function call(op, body = {}, timeoutMs = 120_000) {
   }
   return { error: `call ${op} failed` };
 }
+/** v102: report a launch stage once, never blocking or retrying (an older server without the op just ignores it). */
+function stage(name, extra = {}) {
+  const raw = JSON.stringify({ stage: name, ...extra }), ts = String(Math.floor(Date.now() / 1000));
+  const sig = crypto.createHmac('sha256', JOB.token).update(`${ts}.${TASK}.stage.${raw}`).digest('hex');
+  return fetch(`${JOB.cb}?route=bw&op=stage`, { method: 'POST', body: raw, signal: AbortSignal.timeout(8000), headers: { 'content-type': 'application/json', 'x-bw-task': TASK, 'x-bw-ts': ts, 'x-bw-sig': sig } }).catch(() => null);
+}
 
 // ---------- browser with a realistic, persistent profile ----------
 let ctx, page, tabs = [], cfg;
@@ -572,6 +578,8 @@ async function main() {
   if (cfg.exit === 'actions-direct') { cfg.ip = await ipOf('actions-direct'); await call('exit_ip', { exit: 'actions-direct', ip: cfg.ip }); }
   LEDGER = newLedger(cfg.captcha_ledger ?? []);
   if (cfg.takeover) takeoverWanted = cfg.takeover;
+  await stage('exit', { exit: cfg.exit, ip: cfg.ip ?? null }); // v102: real launch stages
+  stage('browser');
   await openBrowser();
   const first = cfg.resume_url || cfg.start_url;
   if (cfg.desktop && cfg.restore?.urls?.length) await restoreTabsNow(cfg.restore); // v99: a migrated / resumed desktop reopens its tabs

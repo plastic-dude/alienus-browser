@@ -6,6 +6,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { chromium } from 'patchright';
+import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
+import { SESSION_MAX_MS, startTakeover } from './takeover.mjs';
 
 const log = (...a) => { if (process.env.BW_DEBUG) console.log(...a); }; // public logs: silent unless debugging locally
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -51,11 +53,14 @@ async function openBrowser(fresh = false) {
   const dir = `/tmp/bw-profile-${process.pid}-${fresh ? Date.now() : 'main'}`;
   const pu = process.env.BW_LOCAL_PROXY ? (process.env.HTTPS_PROXY || process.env.https_proxy) : ''; // local tests behind a proxy only
   const proxy = pu ? (() => { const u = new URL(pu); return { server: `${u.protocol}//${u.host}`, username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) }; })() : undefined;
-  ctx = await chromium.launchPersistentContext(dir, { proxy,
-    headless: false, viewport: null, // a real window size (xvfb screen), no headless tells
-    args: ['--window-size=1440,900', '--lang=en-US', '--disable-dev-shm-usage'],
-    locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, permissions: [],
-  });
+  // Real Google Chrome when the workflow installed it (Patchright's advice for the least detectable setup), else the bundled
+  // Chromium. No custom user agent: the browser's own UA, with a timezone that matches the machine's IP and one locale.
+  const opts = { proxy, headless: false, viewport: null, // a real window size (xvfb screen), no headless tells
+    args: ['--window-size=1440,900', '--window-position=0,0', '--lang=en-US', '--disable-dev-shm-usage'],
+    locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, permissions: [] };
+  ctx = null;
+  if (!process.env.BW_NO_CHROME && fs.existsSync('/opt/google/chrome/chrome')) ctx = await chromium.launchPersistentContext(dir, { ...opts, channel: 'chrome' }).then((c) => { cfg.engine = 'chrome'; return c; }).catch(() => null);
+  if (!ctx) { ctx = await chromium.launchPersistentContext(dir, opts); cfg.engine = 'chromium'; }
   ctx.setDefaultTimeout(20_000);
   if (cfg.storage && !fresh) {
     try { const st = JSON.parse(cfg.storage); if (st.cookies?.length) await ctx.addCookies(st.cookies.filter((c) => c.name && c.domain)); cfg.origins = st.origins ?? []; } catch { /* bad session */ }
@@ -115,21 +120,22 @@ export function captchaKind(frames) {
   return null;
 }
 
-// An unsolved captcha right now: a widget whose response field is still empty, or a blocking interstitial.
+// An unsolved captcha right now: a widget whose response field is still empty, or a blocking (managed) challenge page.
 const WIDGET_JS = () => {
   const f = (sel) => [...document.querySelectorAll(sel)];
   const empty = (sel) => { const els = f(sel); return els.length ? els.some((e) => !e.value) : null; };
   const t = empty('[name="cf-turnstile-response"]'), g = empty('textarea[name="g-recaptcha-response"]'), h = empty('textarea[name="h-captcha-response"], [name="h-captcha-response"]');
-  return { t, g, h };
+  const cf = !!document.querySelector('#challenge-form, #challenge-running, #challenge-stage, #cf-challenge-running, .cf-browser-verification, #challenge-success-text')
+    || [...document.scripts].some((x) => /\/cdn-cgi\/challenge-platform\//.test(x.src) && /cType|chl_opt|__cf_chl/.test(document.documentElement.innerHTML.slice(0, 40000)));
+  return { t, g, h, cf, turnstile: !!document.querySelector('.cf-turnstile, [name="cf-turnstile-response"]') };
 };
 async function captchaNow(title = '', text = '') {
   const w = await page.evaluate(WIDGET_JS).catch(() => ({}));
-  if (w.t) return 'turnstile'; if (w.g) return 'recaptcha'; if (w.h) return 'hcaptcha';
-  if (w.t === false || w.g === false || w.h === false) return null; // widgets present and solved
-  const k = captchaKind(page.frames().map((f) => f.url()));
-  if (k === 'arkose') return k;
-  if (/just a moment|checking your browser|verify you are human|attention required|are you a robot/i.test(title + ' ' + text.slice(0, 400))) return k || 'interstitial';
-  return null;
+  if (!title) title = await page.title().catch(() => '');
+  if (!text) text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 600)).catch(() => '');
+  const c = classify({ title, text, frames: page.frames().map((f) => f.url()), markers: { cfChallenge: w.cf, turnstile: w.turnstile, turnstileEmpty: w.t, recaptchaEmpty: w.g, hcaptchaEmpty: w.h } });
+  if (!c && (w.t === false || w.g === false || w.h === false)) return null; // widgets present and solved
+  return c?.kind ?? null;
 }
 async function observe() {
   const frames = page.frames();
@@ -214,61 +220,106 @@ async function shotOf(re) {
   const buf = el ? await el.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null) : null;
   return (buf ?? await page.screenshot({ type: 'jpeg', quality: 60 })).toString('base64');
 }
-/** Returns 'solved' | 'gave_up'. Logs every attempt with Alienus (op captcha_log). */
+// One ledger per challenge for the whole task (policy.mjs): 5 min / 12 attempts, no strategy after 2 fails, then the wall.
+let LEDGER = newLedger();
+const siteOfUrl = (u) => { try { const h = new URL(u).hostname.replace(/^www\./, ''); const p = h.split('.'); return p.length > 2 && !/^(co|com|org|net|gov|ac)$/.test(p[p.length - 2]) ? p.slice(-2).join('.') : h; } catch { return ''; } };
+let takeoverWanted = null; // set when Alienus says David asked for the screen (/screen) while this task runs
+const noteServer = (r) => { if (r?.takeover && !takeoverWanted) takeoverWanted = { mode: r.takeover.mode ?? 'control', why: r.takeover.why ?? 'screen' }; return r; };
+/** Wait for a managed challenge to pass on its own (no reload: a reload restarts Cloudflare's scoring). */
+async function waitAutoPass(kind, ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    await sleep(rnd(900, 1400));
+    if (Math.random() < 0.35) await moveTo(rnd(300, 1100), rnd(200, 700));
+    if (await solved(kind)) return true;
+  }
+  return false;
+}
+/** Returns 'solved' | 'wall' | 'takeover'. Every attempt is logged with Alienus (op captcha_log), which also learns per site. */
 async function beatCaptcha(kind) {
-  const started = Date.now(), budget = (cfg.captchaSeconds ?? 300) * 1000;
-  const tried = [];
-  const logIt = (strategy, ok, note = '') => { tried.push(strategy); return call('captcha_log', { kind, strategy, ok, note: String(note).slice(0, 200), url: page.url() }); };
-  let round = 0;
-  while (Date.now() - started < budget) {
-    round++;
-    // Alienus's brain sends the tactics that keep failing on this site (captcha_skip); skipped in the first 2 rounds only
-    const skip = new Set(round <= 2 ? (cfg.captcha_skip ?? []) : []);
-    // 1. many checks pass on their own with a real-looking browser: wait, move the mouse a little
-    await moveTo(rnd(200, 1000), rnd(150, 700)); await sleep(rnd(2500, 5000));
-    if (await solved(kind)) { await logIt('wait', true); return 'solved'; }
-    // 2. the checkbox
-    if ((kind === 'turnstile' || kind === 'interstitial') && !skip.has('checkbox')) { if (await clickInFrame(/challenges\.cloudflare\.com/, 'input[type=checkbox], label, body')) { await sleep(rnd(4000, 7000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
-    if (kind.startsWith('recaptcha') && !skip.has('checkbox')) { if (await clickInFrame(/recaptcha\/(api2|enterprise)\/anchor/, '#recaptcha-anchor')) { await sleep(rnd(2500, 4500)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
-    if (kind === 'hcaptcha' && !skip.has('checkbox')) { if (await clickInFrame(/hcaptcha\.com.*(checkbox|frame=checkbox)/, '#checkbox')) { await sleep(rnd(3000, 5000)); if (await solved(kind)) { await logIt('checkbox', true); return 'solved'; } await logIt('checkbox', false); } }
-    // 3. reCAPTCHA audio challenge: Alienus transcribes the clip (Whisper) and we type it
-    if (kind.startsWith('recaptcha') && !tried.includes('audio-blocked') && !skip.has('audio')) {
-      const bf = await frameOf(/recaptcha\/(api2|enterprise)\/bframe/);
-      if (bf) {
-        try {
+  const site = siteOfUrl(page.url()), key = challengeKey(site, kind);
+  const skip = cfg.captcha_skip ?? [];
+  if (cfg.captcha_wall_fast) for (const s of ['checkbox', 'vision', 'reload', 'fresh-profile', 'audio']) if (!skip.includes(s)) skip.push(s); // the brain: nothing but a human ever passed here
+  const logIt = async (strategy, ok, note = '') => { record(LEDGER, key, strategy, ok); noteServer(await call('captcha_log', { kind, strategy, ok, note: String(note).slice(0, 200), url: page.url(), engine: cfg.engine })); };
+  while (true) {
+    if (takeoverWanted) return 'takeover';
+    const s = nextStrategy(LEDGER, key, kind, skip);
+    if (!s || exhausted(LEDGER, key, kind, skip)) { markWalled(LEDGER, key); return 'wall'; }
+    let ok = false, note = '';
+    try {
+      if (s === 'wait') ok = await waitAutoPass(kind, kind === 'turnstile' || kind === 'interstitial' ? 25_000 : 6_000);
+      else if (s === 'checkbox') {
+        const re = kind.startsWith('recaptcha') ? /recaptcha\/(api2|enterprise)\/anchor/ : kind === 'hcaptcha' ? /hcaptcha\.com.*(checkbox|frame=checkbox)/ : /challenges\.cloudflare\.com/;
+        const sel = kind.startsWith('recaptcha') ? '#recaptcha-anchor' : kind === 'hcaptcha' ? '#checkbox' : 'input[type=checkbox], label';
+        if (!(await frameOf(re))) { await waitAutoPass(kind, 6000); } // the widget often renders a few seconds late
+        if (await clickInFrame(re, sel)) ok = await waitAutoPass(kind, 12_000); else note = 'no checkbox frame';
+      } else if (s === 'audio') {
+        const bf = await frameOf(/recaptcha\/(api2|enterprise)\/bframe/);
+        if (!bf) note = 'no challenge frame';
+        else {
           await bf.locator('#recaptcha-audio-button').click({ timeout: 4000 }); await sleep(rnd(1500, 3000));
-          if (await bf.locator('.rc-doscaptcha-header').count()) { await logIt('audio-blocked', false, 'audio refused for this IP'); tried.push('audio-blocked'); }
+          if (await bf.locator('.rc-doscaptcha-header').count()) { note = 'audio refused for this IP'; record(LEDGER, key, 'audio', false); }
           else {
             const src = await bf.locator('#audio-source').getAttribute('src', { timeout: 6000 });
             const mp3 = Buffer.from(await (await fetch(src)).arrayBuffer()).toString('base64');
             const t = await call('transcribe', { mp3 });
             if (t.text) { await humanType(bf.locator('#audio-response'), t.text.toLowerCase().replace(/[^a-z0-9 ]/g, '').trim()); await sleep(400); await bf.locator('#recaptcha-verify-button').click(); await sleep(3000); }
-            const ok = await solved(kind); await logIt('audio', ok, t.text ? '' : 'no transcript'); if (ok) return 'solved';
+            ok = await solved(kind); note = t.text ? '' : 'no transcript';
           }
-        } catch (e) { await logIt('audio', false, e.message); }
-      }
-    }
-    // 4. vision: Gemini looks at the challenge and says where to click / drag / what to type
-    const re = kind.startsWith('recaptcha') ? /recaptcha\/(api2|enterprise)\/bframe/ : kind === 'hcaptcha' ? /hcaptcha\.com.*challenge/ : kind === 'turnstile' ? /challenges\.cloudflare\.com/ : null;
-    const f = re ? await frameOf(re) : null; const fe = f ? await f.frameElement().catch(() => null) : null; const box = fe ? await fe.boundingBox() : { x: 0, y: 0, width: 1440, height: 900 };
-    if (box && !skip.has('vision')) {
-      const v = await call('captcha_vision', { kind, round, shot: await shotOf(re), size: [Math.round(box.width), Math.round(box.height)] });
-      if (v.clicks?.length || v.drag || v.text) {
-        for (const [x, y] of (v.clicks ?? []).slice(0, 16)) { await humanClickAt(box.x + x * box.width / 1000, box.y + y * box.height / 1000); await sleep(rnd(250, 600)); }
-        if (v.drag) { const [a, b2] = [v.drag.from, v.drag.to]; await moveTo(box.x + a[0] * box.width / 1000, box.y + a[1] * box.height / 1000); await page.mouse.down();
-          const steps = 25; for (let i = 1; i <= steps; i++) { await page.mouse.move(box.x + (a[0] + (b2[0] - a[0]) * i / steps) * box.width / 1000 + rnd(-1, 1), box.y + (a[1] + (b2[1] - a[1]) * i / steps) * box.height / 1000 + rnd(-1, 1)); await sleep(rnd(15, 40)); } await page.mouse.up(); }
-        if (v.text && v.text_at) { await humanClickAt(box.x + v.text_at[0] * box.width / 1000, box.y + v.text_at[1] * box.height / 1000); for (const ch of v.text) { await page.keyboard.type(ch); await sleep(rnd(50, 130)); } }
-        if (v.then_click) await humanClickAt(box.x + v.then_click[0] * box.width / 1000, box.y + v.then_click[1] * box.height / 1000);
-        await sleep(rnd(3000, 5000));
-        const ok = await solved(kind); await logIt('vision', ok, v.note); if (ok) return 'solved';
-      } else await logIt('vision', false, v.note || 'no plan');
-    }
-    // 5. reload the page, then on later rounds start again with a fresh profile
-    if (round % 2 === 1) { await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {}); await logIt('reload', false); }
-    else { const u = page.url(); await openBrowser(true); await page.goto(u, { waitUntil: 'domcontentloaded' }).catch(() => {}); await logIt('fresh-profile', false); }
-    const k2 = (await observe()).captcha; if (!k2) { await logIt('after-reset', true); return 'solved'; } kind = k2;
+        }
+      } else if (s === 'vision') {
+        const re = kind.startsWith('recaptcha') ? /recaptcha\/(api2|enterprise)\/bframe/ : kind === 'hcaptcha' ? /hcaptcha\.com.*challenge/ : kind === 'turnstile' ? /challenges\.cloudflare\.com/ : null;
+        const f = re ? await frameOf(re) : null; const fe = f ? await f.frameElement().catch(() => null) : null; const box = (fe ? await fe.boundingBox() : null) ?? { x: 0, y: 0, width: 1440, height: 900 };
+        const v = await call('captcha_vision', { kind, round: spent(LEDGER, key).attempts + 1, shot: await shotOf(re), size: [Math.round(box.width), Math.round(box.height)] });
+        note = v.note || '';
+        if (v.clicks?.length || v.drag || v.text) {
+          for (const [x, y] of (v.clicks ?? []).slice(0, 16)) { await humanClickAt(box.x + x * box.width / 1000, box.y + y * box.height / 1000); await sleep(rnd(250, 600)); }
+          if (v.drag) { const [a, b2] = [v.drag.from, v.drag.to]; await moveTo(box.x + a[0] * box.width / 1000, box.y + a[1] * box.height / 1000); await page.mouse.down();
+            for (let i = 1; i <= 25; i++) { await page.mouse.move(box.x + (a[0] + (b2[0] - a[0]) * i / 25) * box.width / 1000 + rnd(-1, 1), box.y + (a[1] + (b2[1] - a[1]) * i / 25) * box.height / 1000 + rnd(-1, 1)); await sleep(rnd(15, 40)); } await page.mouse.up(); }
+          if (v.text && v.text_at) { await humanClickAt(box.x + v.text_at[0] * box.width / 1000, box.y + v.text_at[1] * box.height / 1000); for (const ch of v.text) { await page.keyboard.type(ch); await sleep(rnd(50, 130)); } }
+          if (v.then_click) await humanClickAt(box.x + v.then_click[0] * box.width / 1000, box.y + v.then_click[1] * box.height / 1000);
+          ok = await waitAutoPass(kind, 5000);
+        } else note = note || 'no plan';
+      } else if (s === 'reload') { await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {}); ok = await waitAutoPass(kind, 15_000); }
+      else if (s === 'fresh-profile') { const u = page.url(); await openBrowser(true); await page.goto(u, { waitUntil: 'domcontentloaded' }).catch(() => {}); ok = await waitAutoPass(kind, 15_000); }
+    } catch (e) { note = String(e?.message ?? e).split('\n')[0].slice(0, 120); }
+    await logIt(s, ok, note);
+    if (ok) return 'solved';
+    const k2 = await captchaNow();
+    if (!k2) { await logIt('after-reset', true); return 'solved'; }
+    kind = k2;
   }
-  return 'gave_up';
+}
+
+// ---------- live takeover (David drives from the Telegram Mini App) ----------
+/** Open the screen for David, wait until he taps Done (or 30 minutes), close it, and report what changed. */
+async function takeover(why, mode = 'control', o = {}) {
+  const before = await captchaNow();
+  let tk;
+  try { tk = await startTakeover(); }
+  catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e) }; }
+  const started = Date.now();
+  const r = await call('takeover_ready', { ...tk.secrets, why, mode, url: page.url(), captcha: before, site: siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  let outcome = 'expired';
+  if (!r.error && !r.stop) {
+    const waitOpen = (cfg.takeover_open_seconds ?? 600) * 1000; // nobody opened it in 10 min: close and pause (David can reopen)
+    while (Date.now() - started < SESSION_MAX_MS) {
+      await sleep(4000);
+      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url() });
+      if (p.stop) { outcome = 'stopped'; break; }
+      if (p.state === 'done' || p.state === 'skip') { outcome = p.state; break; }
+      if (!tk.state.everConnected && Date.now() - started > waitOpen) { outcome = 'unopened'; break; }
+    }
+  } else outcome = 'refused';
+  tk.stop();
+  // his tabs: follow the newest one he used
+  page = tabs.filter((t) => !t.isClosed()).slice(-1)[0] ?? page;
+  const after = await captchaNow();
+  const st = await ctx.storageState().catch(() => null);
+  const res = await call('takeover_end', { outcome, minutes: Math.round((Date.now() - started) / 60000), url: page.url(), site: siteOfUrl(page.url()), captcha_before: before, captcha_after: after, used: tk.state.everConnected,
+    storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null });
+  if (before && !after && tk.state.everConnected) record(LEDGER, challengeKey(siteOfUrl(page.url()), before), 'human', true);
+  return { outcome, used: tk.state.everConnected, before, after, resume: res?.resume ?? null, minutes: (Date.now() - started) / 60000 };
 }
 
 // ---------- actions ----------
@@ -299,37 +350,65 @@ async function act(a) {
 }
 
 // ---------- main loop ----------
+const takeoverNote = (t) => t.outcome === 'done' || t.outcome === 'skip'
+  ? (t.before && !t.after ? 'David took the screen and got past the check himself. Carry on with the task from the page you are on now.' : `David had the screen (${t.used ? 'used it' : 'did not use it'}) and tapped ${t.outcome === 'skip' ? 'Skip' : 'Done'}. Look at the page fresh and carry on from where it is now.`)
+  : `The live screen closed (${t.outcome}). Carry on from the page as it is now.`;
+/** A challenge on the page: strategies within the caps, then the wall (one message with Take over). null = carry on. */
+async function handleChallenge(kind, o) {
+  const site = siteOfUrl(page.url()), key = challengeKey(site, kind);
+  const r = exhausted(LEDGER, key, kind, cfg.captcha_skip ?? []) ? 'wall' : await beatCaptcha(kind);
+  if (r === 'solved') return { last: 'captcha passed' };
+  if (r === 'takeover') return { last: null };
+  const sp = spent(LEDGER, key);
+  const t = await takeover('wall', 'control', { attempts: sp });
+  o.deadline += t.minutes * 60_000;
+  if (t.outcome === 'skip') return { finish: { type: 'done', success: false, summary: `Blocked by the ${kind} check on ${site}; David tapped Skip.` } };
+  if (t.outcome !== 'done' && !(t.used && t.before && !t.after)) return { finish: { type: 'done', success: false, waiting: true, wall: { site, kind, ...sp, takeover: t.outcome }, summary: `waiting for David: ${site} blocked me at its ${kind === 'interstitial' || kind === 'turnstile' ? 'Cloudflare' : kind} check after ${sp.attempts} tries in ${Math.round(sp.seconds / 60)} min; Take over or /session ${site}` } };
+  return { last: takeoverNote(t) };
+}
 async function main() {
   const init = await call('init', {});
   if (init.stop || init.error) return;
   cfg = { ...init, tz: await geo() };
+  LEDGER = newLedger(cfg.captcha_ledger ?? []);
+  if (cfg.takeover) takeoverWanted = cfg.takeover;
   await openBrowser();
-  if (cfg.start_url) await page.goto(cfg.start_url, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
+  const first = cfg.resume_url || cfg.start_url;
+  if (first) await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => log('goto', e.message));
   let last = cfg.resume_note ?? 'started', steps = 0;
-  const deadline = Date.now() + (cfg.max_minutes ?? 40) * 60_000;
-  while (Date.now() < deadline && steps < (cfg.max_steps ?? 60)) {
+  const o2 = { deadline: Date.now() + (cfg.max_minutes ?? 40) * 60_000 };
+  while (Date.now() < o2.deadline && steps < (cfg.max_steps ?? 60)) {
+    if (takeoverWanted) {
+      const w = takeoverWanted; takeoverWanted = null;
+      const t = await takeover(w.why ?? 'screen', w.mode ?? 'control');
+      o2.deadline += t.minutes * 60_000;
+      if (cfg.screen_only) return finish({ type: 'done', success: t.outcome === 'done', summary: `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
+      last = takeoverNote(t);
+    }
     steps++;
     let o = await observe();
     if (o.captcha) {
-      const r = await beatCaptcha(o.captcha);
-      if (r !== 'solved') {
-        const ans = await askDavid({ kind: 'captcha', question: `A ${o.captcha} check I couldn't get past in ~5 minutes on ${page.url().slice(0, 120)}. Reply with the answer if it's a text/picture one, or "skip".`, shot: await shotOf(null) });
-        if (!ans || /^skip$/i.test(ans)) { last = 'captcha unsolved; David skipped or did not answer'; }
-        else { last = `David answered the captcha: "${ans}" (type it where the challenge asks)`; }
-      } else last = 'captcha passed';
+      const h = await handleChallenge(o.captcha, o2);
+      if (h.finish) return finish(h.finish, await observe());
+      if (h.last === null) continue; // David asked for the screen mid-challenge
+      last = h.last;
       o = await observe();
     }
-    const d = await call('think', { obs: { ...o, shot: undefined }, shot: o.shot, last, step: steps }, 150_000);
+    const d = noteServer(await call('think', { obs: { ...o, shot: undefined }, shot: o.shot, last, step: steps }, 150_000));
     if (d.stop) break;
+    if (d.takeover) continue;
     if (d.error) { last = d.error; await sleep(5000); continue; }
     const list = d.actions ?? (d.action ? [d.action] : [{ type: 'wait', ms: 3000 }]);
     const results = [];
     let finished = false;
     for (const a of list) {
       if (a.type === 'done') { await finish(a, o); finished = true; break; }
-      if (a.type === 'ask_david' && a.kind === 'captcha') { // never ask before trying: run the strategies on whatever is there
-        const k = (await captchaNow()) || captchaKind(page.frames().map((f) => f.url())) || 'turnstile';
-        if ((await beatCaptcha(k)) === 'solved') { results.push('captcha passed by itself (no need to ask David)'); break; }
+      if (a.type === 'ask_david' && a.kind === 'captcha') { // never ask David to "solve" a click check: the challenge routine decides (caps, then Take over)
+        const k = (await captchaNow()) || 'interstitial';
+        const h = await handleChallenge(k, o2);
+        if (h.finish) { await finish(h.finish, await observe()); finished = true; break; }
+        results.push(h.last ?? 'screen handed to David');
+        break;
       }
       if (a.type === 'ask_david') { const ans = await askDavid({ kind: a.kind ?? 'info', question: a.question, shot: o.shot }); results.push(ans ? `David answered: "${ans}"` : 'David did not answer in time'); if (!ans && cfg.pause_if_unanswered) { await finish({ type: 'done', success: false, waiting: true, summary: `waiting for David: ${a.question}` }, o); finished = true; } break; }
       if (a.type === 'post_approval') { // public post in David's name: the card is with David; wait for Post / Edit / Skip
@@ -361,8 +440,9 @@ async function askDavid(q) {
 }
 async function finish(a, o) {
   const st = await ctx.storageState().catch(() => null);
-  await call('done', { success: !!a.success, summary: a.summary ?? '', submitted: !!a.submitted, data: a.data ?? null, waiting: !!a.waiting, dry: !!a.dry,
+  await call('done', { success: !!a.success, summary: a.summary ?? '', submitted: !!a.submitted, data: a.data ?? null, waiting: !!a.waiting, dry: !!a.dry, wall: a.wall ?? null, engine: cfg?.engine,
     final_url: page.url(), shot: o?.shot ?? null, storage: st ? JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) }) : null });
   await ctx.close().catch(() => {});
 }
-main().catch(async (e) => { await call('done', { success: false, summary: `worker error: ${String(e?.message ?? e).slice(0, 300)}` }).catch(() => {}); }).finally(() => process.exit(0));
+export const _test = { classify };
+if (!process.env.BW_NO_MAIN) main().catch(async (e) => { await call('done', { success: false, summary: `worker error: ${String(e?.message ?? e).slice(0, 300)}` }).catch(() => {}); }).finally(() => process.exit(0));

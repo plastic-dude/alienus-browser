@@ -66,7 +66,8 @@ async function openBrowser(fresh = false) {
   if (pref === 'firefox' || pref === 'webkit') {
     try {
       const pw = await import('playwright');
-      ctx = await pw[pref].launchPersistentContext(dir, { proxy, headless: false, viewport: { width: 1440, height: 860 }, locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, ...(pref === 'firefox' ? { args: ['-width', '1440', '-height', '900'] } : {}) });
+      const launching = pw[pref].launchPersistentContext(dir, { proxy, headless: false, viewport: { width: 1440, height: 860 }, locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, timeout: 60_000 });
+      ctx = await Promise.race([launching, sleep(75_000).then(() => { throw new Error('start timed out after 75 s'); })]);
       cfg.engine = pref;
     } catch (e) { log('engine', pref, e?.message); cfg.engine_error = `${pref} did not start (${String(e?.message ?? e).split('\n')[0].slice(0, 120)}); using Chrome`; ctx = null; }
   }
@@ -323,9 +324,13 @@ export async function tabList() {
     const title = await Promise.race([t.title().catch(() => ''), sleep(400).then(() => '')]);
     out.push({ title, url: t.url(), active: vis === 'visible' });
   }
-  const front = out.findIndex((x) => x.active);
-  if (front >= 0) page = list[front]; // David clicked Chrome's own tab strip on the screen: follow it
-  else if (out.length) out[Math.max(0, list.indexOf(page))].active = true;
+  const vis = out.map((x, i) => x.active ? i : -1).filter((i) => i >= 0);
+  const cur = list.indexOf(page);
+  // one visible tab = the one in front (David may have clicked Chrome's own tab strip): follow it. Several visible (WebKit
+  // and Firefox open each page as a window): keep the one we switched to.
+  const front = vis.length === 1 ? vis[0] : vis.includes(cur) ? cur : (vis[vis.length - 1] ?? Math.max(0, cur));
+  out.forEach((x, i) => { x.active = i === front; });
+  if (list[front]) page = list[front];
   return out;
 }
 /** One command from the Mini App: goto / back / forward / reload / newtab / switch / close / home. */

@@ -592,7 +592,7 @@ async function main() {
       const w = takeoverWanted; takeoverWanted = null;
       const t = await takeover(w.why ?? 'screen', w.mode ?? 'control');
       o2.deadline += t.minutes * 60_000;
-      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'failed' ? `The screen didn't open: ${String(t.error ?? 'unknown error').slice(0, 160)}` : t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
+      if (cfg.screen_only) return finish({ type: 'done', success: ['done', 'skip', 'migrated', 'idle', 'stopped', 'capped'].includes(t.outcome), /* v103: closing a desktop (Close / Close all) is a normal end too */ /* v100: a normal close or hand-over is not a failed task */ summary: t.outcome === 'failed' ? `The screen didn't open: ${String(t.error ?? 'unknown error').slice(0, 160)}` : t.outcome === 'migrated' ? `Desktop moved to a fresh machine after ${Math.round(t.minutes)} min (same tabs and sign-ins).` : t.outcome === 'skip' ? `Desktop closed by David after ${Math.round(t.minutes)} min.` : `David used the live screen (${t.outcome}, ${Math.round(t.minutes)} min).`, data: { screen: true, outcome: t.outcome } }, await observe());
       last = takeoverNote(t);
     }
     steps++;

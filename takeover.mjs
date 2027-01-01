@@ -74,6 +74,6 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   const stop = () => { state.closed = true; br.close(); for (const p of procs) { try { p.kill('SIGTERM'); } catch { /* gone */ } } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
   if (!host) { stop(); throw new Error('the free tunnel did not come up'); }
   // the quick tunnel needs a few seconds before its DNS name answers
-  for (let i = 0; i < 20; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); if (r.status === 404) break; } catch { /* not yet */ } await sleep(1500); }
+  let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
   return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop };
 }

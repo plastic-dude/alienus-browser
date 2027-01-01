@@ -6,9 +6,10 @@
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
-import { Gestures, baseSize, clampPan } from './touch.js';
-import { snapOrb, orbDodge, menuPlacement } from './orb.js';
-import { bootRows, stallLine, fmtDur } from './stages.js?v=103.1';
+import { Gestures, baseSize, clampPan } from './touch.js?v=103.3';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=103.3';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=103.3';
+const VER = '103.3'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -52,14 +53,15 @@ function connect() {
   if (rfb) { try { rfb.disconnect(); } catch { /* gone */ } rfb = null; }
   $('screen').innerHTML = '';
   connectedWith = sess.full ? 'full' : 'view';
-  rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
+  const me = rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
   rfb.addEventListener('connect', () => { switching = false; reconnects = 0; show(''); bootLive(); chipShow(3000); layout(); waitFb(); });
   rfb.addEventListener('disconnect', async (e) => {
+    if (me !== rfb) return; // v103.3: a replaced socket's late close (switching desktops, a hand-over) must not count against the new start: it used to fail it at once
     if (boot.on) { // v102 root-cause fix: a fresh quick tunnel often refuses the first handshakes for a few seconds. Retry (this used to stop for good: the launcher path left switching=true, so the first refusal was never retried)
       boot.tries = (boot.tries ?? 0) + 1;
       const since = Date.now() - (boot.authAt || Date.now());
-      if (since < 45000) { if (boot.tries === 1 || boot.tries % 5 === 0) clog('ws_retry', `try ${boot.tries} after ${fmtDur(since)}`); $('bootStall').hidden = false; $('bootStall').textContent = `The screen's tunnel isn't answering yet (try ${boot.tries}, ${fmtDur(since)}); retrying…`; setTimeout(() => { if (boot.on && sess) connect(); }, Math.min(3000, 800 + 400 * boot.tries)); return; }
+      if (since < 120000) { /* v103.3: 45 s -> 120 s (David's iPhone 14:31 WAT: 17 refusals in 45 s, then a plain failure) */ if (boot.tries === 1 || boot.tries % 10 === 0) clog('ws_retry', `try ${boot.tries} after ${fmtDur(since)}`); $('bootStall').hidden = false; $('bootStall').textContent = `The screen's tunnel isn't answering yet (try ${boot.tries}, ${fmtDur(since)}); retrying…`; setTimeout(() => { if (boot.on && sess) connect(); }, Math.min(3000, 800 + 400 * boot.tries)); return; }
       bootFail(`Couldn't reach the screen from this phone after ${boot.tries} tries in ${fmtDur(since)} (the connection ${e.detail?.clean ? 'was closed' : 'failed'} before the first picture).`, `ws ${e.detail?.clean ? 'clean' : 'failed'} x${boot.tries}`); return;
     }
     if (closing || switching) return;
@@ -113,7 +115,7 @@ async function moveTo(id) {
   await switchTo(id);
   if (keepMode === 'watch' && mode !== 'watch') setMode('watch');
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && sess) ping(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && sess) ping(); if (boot.on) clog(document.hidden ? 'hidden' : 'visible', `during start, ${fmtDur(Date.now() - boot.t0)}`); }); // v103.3: iOS pauses the app while he's away (14:16-14:23 gap)
 async function done(action = 'done') {
   if (closing || !sess) return;
   closing = true; haptic('success');
@@ -525,7 +527,7 @@ function bootDraw() {
 }
 $('bootList').addEventListener('click', (e) => { const a = e.target.closest('a[data-run]'); if (!a) return; e.preventDefault(); const u = boot.st.run_url; if (!u) return; try { tg?.openLink ? tg.openLink(u) : window.open(u, '_blank'); } catch { window.open(u, '_blank'); } });
 function bootShow(task) {
-  Object.assign(boot, { on: true, task, st: {}, off: 0, usual: {}, t0: Date.now(), live: null });
+  Object.assign(boot, { on: true, task, st: {}, off: 0, usual: {}, t0: Date.now(), live: null, authAt: 0, tries: 0 });
   show(''); $('boot').hidden = false; $('bootErr').hidden = true; $('bootStall').hidden = true; $('bootList').innerHTML = '';
   clearInterval(boot.timer); boot.timer = setInterval(bootDraw, 1000); bootDraw();
 }
@@ -548,6 +550,7 @@ function bootFail(text, code) {
 }
 async function openScreen(task) {
   bootShow(task);
+  clog('open', `v${VER}`);
   let netFails = 0;
   for (;;) {
     try {
@@ -580,7 +583,7 @@ async function openScreen(task) {
   if (r?.engine_error) toast(r.engine_error, 6000);
   else if (a && r?.exit && a.exit !== r.exit) toast(`${exitName(a.exit)} didn't come up, so this runs on ${exitName(r.exit)}${r.ip ? ` (${r.ip})` : ''}.`, 6000);
   try { connect(); } catch (e) { bootFail(`The viewer couldn't start on this phone: ${e.message}`, `connect ${e.message}`); }
-  setTimeout(() => { if (boot.on && !boot.live) bootFail(`Got the screen keys, but this phone did not reach the screen within 60 s (${boot.tries ?? 0} tries).`, 'ws timeout'); }, 60000);
+  const authAt = boot.authAt; setTimeout(() => { if (boot.on && !boot.live && boot.authAt === authAt) bootFail(`Got the screen keys, but this phone did not reach the screen within 2 min (${boot.tries ?? 0} tries).`, 'ws timeout'); }, 125000);
 }
 async function start() {
   if (tg) {

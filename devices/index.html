@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org; connect-src https://*.supabase.co; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
 <title>Alienus devices</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="devices.css?v=110">
+<link rel="stylesheet" href="devices.css?v=111">
 </head>
 <body>
 <main>
@@ -17,9 +17,11 @@
     <h2>Add a device</h2>
     <div class="seg" id="plats"><button data-p="iphone" type="button">iPhone</button><button data-p="android" type="button">Android</button><button data-p="windows" type="button">Windows laptop</button></div>
     <p class="hint" id="ctxLine"></p>
+    <p class="hint">New: the iPhone shortcut installs with one tap (any file, several photos, HEIC, up to 25 MB, smarter replies). Tap iPhone above to get it with a fresh link; your current shortcut keeps working.</p>
   </section>
   <section id="setupView" hidden>
     <h2 id="setupTitle">Setup</h2>
+    <div id="oneTap" class="onetap" hidden></div>
     <div class="warnbox">This key is shown <b>only now</b>. Copy it into the shortcut, then close this page. Anyone with it can send things to Alienus (nothing else); revoke it here any time.</div>
     <h3>Send to Alienus URL</h3><div class="copy"><code id="inbox"></code><button type="button" data-copy="inbox">Copy</button></div><p class="hint" id="inboxHint">Your key is already inside this URL, so the Shortcut needs <b>no header</b>. Paste it as the URL of Get Contents of URL.</p>
     <div id="backupBox" hidden><h3>Backup URL (if the one above ever fails)</h3><div class="copy"><code id="inboxBackup"></code><button type="button" data-copy="inboxBackup">Copy</button></div></div>
@@ -32,6 +34,6 @@
   </section>
   <p id="note" class="note" hidden></p>
 </main>
-<script type="module" src="devices.js?v=110"></script>
+<script type="module" src="devices.js?v=111"></script>
 </body>
 </html>

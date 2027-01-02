@@ -1,4 +1,4 @@
-// Alienus devices (v98): Telegram Mini App to link an iPhone / Android / Windows laptop. Telegram's signed initData proves
+// Alienus devices (v98; v111 one-tap installs): Telegram Mini App to link an iPhone / Android / Windows laptop. Telegram's signed initData proves
 // it's David; the per-device key is created server-side and shown here once (only its hash is stored).
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -36,6 +36,7 @@ for (const b of document.querySelectorAll('#plats button')) b.addEventListener('
     $('more').innerHTML = j.platform === 'iphone' ? `<h3>Calendar push URL</h3><div class="copy"><code id="ctx">${esc(j.context)}</code><button type="button" data-copy="ctx">Copy</button></div><h3>Reminders-to-iPhone URL</h3><div class="copy"><code id="out">${esc(j.outbox)}</code><button type="button" data-copy="out">Copy</button></div>` : '';
     $('steps').innerHTML = j.steps.map((s) => `<h3>${esc(s.title)}</h3><ol>${s.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`).join('');
     $('scriptBox').hidden = !j.script; if (j.script) $('script').textContent = j.script;
+    oneTap(j);
     wireCopy(); haptic('success');
   } catch (e) { haptic('error'); note(e.message, true); }
 });
@@ -55,3 +56,25 @@ try { tg?.BackButton?.onClick(() => { if (!$('setupView').hidden) load(); else t
   if (!tg?.initData) { note('Open this from your Alienus chat (/phone).', true); return; }
   load();
 })();
+
+// v111: one tap. iPhone: copy the personal link, then open the signed shortcut (Shortcuts asks for the link once: paste).
+// Android: HTTP Shortcuts import link (one-time, 30 min) with the link already inside.
+const open = (u) => { try { tg.openLink(u); } catch { location.href = u; } };
+async function copyText(t) { try { await navigator.clipboard.writeText(t); return true; } catch { return false; } }
+function oneTap(j) {
+  const box = $('oneTap'); box.hidden = true; box.innerHTML = '';
+  if (j.platform === 'iphone' && j.ios_install) {
+    box.innerHTML = `<h3>One tap</h3><button id="instIos" class="primary wide" type="button">⬇️ Install “Send to Alienus”</button>
+      <ol class="guide"><li><b>Tap the button.</b> Your link is copied, Safari opens the shortcut.</li><li><b>Add Shortcut</b> in Shortcuts. When it asks for your Alienus link: tap the box → <b>Paste</b> → Done.</li><li><b>Share anything</b> → Send to Alienus. Photos, screenshots, PDFs, files, links, text; several at once.</li></ol>
+      <p class="hint">Safari asks “Download?” first on some iPhones: tap Download, then open it from the ⬇️ in the address bar. <a href="#" id="instScheme">Open in the Shortcuts app instead</a>.</p>`;
+    box.hidden = false;
+    $('instIos').onclick = async () => { haptic(); const ok = await copyText(j.inbox); note(ok ? 'Link copied. Opening the shortcut…' : 'Tap Copy below first, then Install.', !ok); if (ok) setTimeout(() => open(j.ios_install.file), 350); };
+    $('instScheme').onclick = async (e) => { e.preventDefault(); await copyText(j.inbox); location.href = j.ios_install.scheme; };
+  } else if (j.platform === 'android' && j.android_import) {
+    box.innerHTML = `<h3>One tap</h3><button id="getApp" class="wide" type="button">1 · Get HTTP Shortcuts (free)</button><button id="instAnd" class="primary wide" type="button">2 · Import to HTTP Shortcuts</button>
+      <p class="hint">Your link is already inside the import (it works for 30 minutes). Then share photos or files → <b>Send to Alienus</b>, or text and links → <b>Send text to Alienus</b>.</p>`;
+    box.hidden = false;
+    $('getApp').onclick = () => open(j.android_import.app);
+    $('instAnd').onclick = () => { haptic(); open(j.android_import.link); };
+  }
+}

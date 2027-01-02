@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>upload test</title>
+<body style="margin:0;font:20px sans-serif;padding:16px">
+<h2>Upload test (v109 QA)</h2>
+<label id=lb style="display:block;padding:40px 10px;background:#4a8cff;color:#fff;text-align:center;border-radius:12px">Choose a file<input id=f type=file style="display:none"></label>
+<pre id=o style="white-space:pre-wrap">no file yet</pre>
+<script>f.onchange=()=>{const x=f.files[0];o.textContent=x?`GOT ${x.name} ${x.size} B ${x.type}`:'none';document.title=x?`GOT ${x.name} ${x.size}`:'none';};</script>

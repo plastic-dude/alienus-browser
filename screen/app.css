@@ -100,3 +100,22 @@ button { font: inherit; color: inherit; cursor: pointer; }
 #bootErr { margin-top: 14px; color: #ff7b72; font-size: 14px; white-space: pre-wrap; }
 #bootStall[hidden], #bootErr[hidden] { display: none; }
 @keyframes bootPulse { 50% { opacity: .35; } }
+
+/* v109 phone-fit + files */
+.row2 { display: flex; gap: 6px; margin-top: 8px; }
+.row2 button { flex: 1; height: 36px; border: 0; border-radius: 12px; background: rgba(255,255,255,.12); color: #fff; font-size: 14px; }
+.bar { position: fixed; left: 8px; right: 8px; bottom: calc(var(--kb) + 10px + env(safe-area-inset-bottom)); z-index: 13; display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 12px; border-radius: 16px; font-size: 14px; color: #fff; }
+.bar[hidden] { display: none; }
+.bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar button { height: 34px; padding: 0 12px; border: 0; border-radius: 11px; background: rgba(255,255,255,.14); color: #fff; font-size: 14px; }
+.bar button.primary, #filesSheet button.primary { background: var(--tg-theme-button-color, #2f7cf6); color: var(--tg-theme-button-text-color, #fff); }
+#chooserBar { bottom: calc(var(--kb) + 58px + env(safe-area-inset-bottom)); }
+#filesSheet .row { display: flex; align-items: center; gap: 6px; }
+#filesSheet .row button { height: 34px; padding: 0 12px; border: 0; border-radius: 11px; color: #fff; font-size: 14px; }
+#filesSheet .hint { color: rgba(255,255,255,.6); font-size: 12px; margin: 6px 2px; }
+#filesList { max-height: 50vh; overflow-y: auto; }
+.file { display: flex; align-items: center; gap: 6px; padding: 7px 4px; border-top: 1px solid var(--line); color: #fff; font-size: 13px; }
+.file .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file .s { color: rgba(255,255,255,.55); font-size: 11px; white-space: nowrap; }
+.file button { height: 30px; padding: 0 9px; border: 0; border-radius: 9px; background: rgba(255,255,255,.14); color: #fff; font-size: 12px; }
+#signupBar { bottom: calc(var(--kb) + 106px + env(safe-area-inset-bottom)); }

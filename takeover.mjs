@@ -87,7 +87,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
       if (r.status === 0 && r.stdout?.length >= 16) {
         fs.writeFileSync(pf, r.stdout, { mode: 0o600 });
         const v = spawn(tools.tiger.server, ['-display', disp, '-rfbport', String(VNC_PORT), '-localhost', '-SecurityTypes', 'VncAuth', '-PasswordFile', pf, '-AlwaysShared', '-FrameRate', '60', '-PollingCycle', '20'], { stdio: 'ignore' });
-        if (await vncUp()) { vncProc = v; return 'tigervnc'; }
+        if (await vncUp() && v.exitCode === null) { vncProc = v; return 'tigervnc'; }
         try { v.kill('SIGTERM'); } catch { /* gone */ }
       }
     }
@@ -96,7 +96,15 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
     const vnc = spawn('x11vnc', ['-display', disp, '-rfbport', String(VNC_PORT), '-localhost', '-forever', '-shared', '-passwdfile', `rm:${pf}`, '-quiet', '-xkb', '-ncache', '0', '-cursor', 'most', '-wait', '5', '-defer', '5', '-nonap'], { stdio: 'ignore' });
     vncProc = vnc; await vncUp(); return 'x11vnc';
   };
-  const vncDown = async () => { const v = vncProc; vncProc = null; if (!v) return; try { v.kill('SIGTERM'); } catch { /* gone */ } for (let i = 0; i < 20 && v.exitCode === null && v.signalCode === null; i++) await sleep(100); };
+  const portFree = () => new Promise((r) => { const s = net.connect(VNC_PORT, '127.0.0.1', () => { s.destroy(); r(false); }); s.on('error', () => r(true)); });
+  const vncDown = async () => {
+    const v = vncProc; vncProc = null; if (!v) return 'none';
+    try { v.kill('SIGTERM'); } catch { /* gone */ }
+    for (let i = 0; i < 30 && v.exitCode === null && v.signalCode === null; i++) await sleep(100);
+    if (v.exitCode === null && v.signalCode === null) { try { v.kill('SIGKILL'); } catch { /* gone */ } await sleep(200); }
+    for (let i = 0; i < 30 && !(await portFree()); i++) await sleep(100); // the new server must get the port, not find the old one answering
+    return (await portFree()) ? 'down' : 'port still busy';
+  };
   const server = await startVnc(display);
   timing.vnc_ms = Date.now() - t0; timing.server = server;
   const state = { conns: 0, closed: false, everConnected: false, lastConn: 0 };
@@ -122,6 +130,6 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   // the quick tunnel needs a few seconds before its DNS name answers
   let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
   timing.ready_ms = Date.now() - t0;
-  const rebind = async (disp) => { await vncDown(); timing.server = await startVnc(disp); return timing.server; }; // v109
+  const rebind = async (disp) => { const t = Date.now(); const down = await vncDown(); timing.server = await startVnc(disp); return { server: timing.server, down, display: disp, alive: vncProc ? vncProc.exitCode === null : false, ms: Date.now() - t }; }; // v109
   return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing, rebind };
 }

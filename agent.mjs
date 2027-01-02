@@ -87,7 +87,7 @@ export function sandboxWrapper(exe, user = SANDBOX_USER) {
 }
 // ---------- v109 phone-fit screen, downloads to the phone, uploads from the phone ----------
 const ORIG_X = { display: process.env.DISPLAY, xauth: process.env.XAUTHORITY }; // xvfb-run's 1440x900 screen
-let OWN_X = null, TK = null, PHONE_FIT = null, SIZE_SEQ = 0;
+let OWN_X = null, TK = null, PHONE_FIT = null, SIZE_SEQ = 0, SIZE_NOTE = null;
 const FIT_SESS = new WeakMap();
 /** Chrome's version -> a phone Chrome profile (UA + client hints). null = not a phone or mobile look off. */
 function phoneChromeProfile(exe) {
@@ -146,13 +146,14 @@ async function resizeDesktop(c) {
   const t0 = Date.now();
   await ctx.close().catch(() => {}); ctx = null;
   const old = await sizeDisplay();
-  if (TK) await TK.rebind(process.env.DISPLAY).catch((e) => log('rebind', e?.message));
+  let rb = null;
+  if (TK) rb = await TK.rebind(process.env.DISPLAY).catch((e) => ({ error: String(e?.message ?? e).slice(0, 120) }));
   killX(old);
   if (st) cfg.storage = JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) });
   await openBrowser();
   await restoreTabsNow({ urls: tl.map((t) => t.url || 'about:blank'), active: Math.max(0, tl.findIndex((t) => t.active)) });
   SIZE_SEQ = Number(c.seq) || SIZE_SEQ;
-  log('resized', cfg.size, Date.now() - t0, 'ms');
+  SIZE_NOTE = { size: cfg.size, ms: Date.now() - t0, display: process.env.DISPLAY, own: OWN_X?.n ?? null, tk: !!TK, rebind: rb, tabs: tl.length, at: new Date().toISOString() }; // v109: what the re-fit did (Alienus keeps it for diagnosis)
 }
 // v109 sign-up help: a registration / verification page on the machine's own IP gets a one-tap "Use WARP" in the Mini App
 let SIGNUP = null, signupAt = 0;
@@ -610,7 +611,7 @@ async function takeover(why, mode = 'control', o = {}) {
       if (tk.state.conns > 0) lastActive = Date.now();
       if (cfg.desktop) await signupCheck().catch(() => {});
       const notes = UPLOAD_NOTES.splice(0); // v109: the real size, the page's open file request, what happened to phone files
-      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb, ...(cfg.desktop ? { size: cfg.ran_size ?? 'desktop', screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : null, size_seq: SIZE_SEQ, chooser: chooserView(), signup: SIGNUP, exit: cfg.exit, ip: cfg.ip ?? null, ...(notes.length ? { upload_notes: notes } : {}) } : {}) });
+      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb, ...(cfg.desktop ? { size: cfg.ran_size ?? 'desktop', screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : null, size_seq: SIZE_SEQ, ...(SIZE_NOTE ? { size_note: SIZE_NOTE } : {}), chooser: chooserView(), signup: SIGNUP, exit: cfg.exit, ip: cfg.ip ?? null, ...(notes.length ? { upload_notes: notes } : {}) } : {}) });
       for (const c of p.cmds ?? []) { if (Number(c.seq) <= ack) continue; try { await runNav(c); } catch (e) { log('nav', e?.message); } ack = Number(c.seq); lastActive = Date.now(); }
       for (const k of ['input_at', 'app_at']) { const v = Date.parse(p[k] ?? '') || 0; if (v && v <= Date.now() + 5000) lastActive = Math.max(lastActive, Math.min(v, Date.now())); }
       if (p.stop) { outcome = 'stopped'; break; }

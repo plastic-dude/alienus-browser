@@ -6,10 +6,10 @@
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
-import { Gestures, baseSize, clampPan } from './touch.js?v=109';
-import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=109';
-import { bootRows, stallLine, fmtDur } from './stages.js?v=109';
-import { isPhoneClient, myScreenOf, needsRefit, fmtBytes, newReady, sizeLabel } from './phonefit.js?v=109';
+import { Gestures, baseSize, clampPan } from './touch.js?v=116';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=116';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=116';
+import { isPhoneClient, myScreenOf, needsRefit, fmtBytes, newReady, sizeLabel } from './phonefit.js?v=116';
 const VER = '109'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
 
 const tg = window.Telegram?.WebApp;
@@ -141,7 +141,8 @@ async function setMode(m) {
   chipShow();
 }
 function labelMode() {
-  const w = menuBtn('watch'); if (w) { w.textContent = mode === 'watch' ? '🖐' : '👁'; w.title = mode === 'watch' ? 'Take control' : 'Watch only'; }
+  const w = menuBtn('watch'); if (w) { w.classList.toggle('on', mode !== 'watch'); w.title = mode === 'watch' ? 'Take control' : 'Watching only? Tap to watch'; w.setAttribute('aria-pressed', String(mode !== 'watch')); } // v116 hand: lit = you drive
+  for (const a of ['up', 'size']) { const b = menuBtn(a); if (b) b.disabled = mode === 'watch' || (a === 'size' && !sess?.desktop); }
   const k = menuBtn('kb'); if (k) k.disabled = mode === 'watch';
   for (const a of ['nav']) { const b = menuBtn(a); if (b) b.disabled = mode === 'watch' || !sess?.nav; }
 }
@@ -175,7 +176,7 @@ const kbOpen = () => document.activeElement === kb;
 // v99 (David's iPhone, 2027-01-01: the launcher's Start page field lost the keyboard after "q/"): every keyboard guard
 // below is scoped to the hidden remote-keyboard input, and only while the remote screen is what he is looking at.
 // Real inputs (launcher, address bar, site field, the vault and code forms) are never blurred, re-hidden or intercepted.
-const screenActive = () => !!(sess && rfb) && $('launcher').hidden && $('navSheet').hidden && $('sessSheet').hidden && $('filesSheet').hidden;
+const screenActive = () => !!(sess && rfb) && $('launcher').hidden && ($('navSheet').hidden || document.activeElement !== $('url')) && $('sessSheet').hidden && $('filesSheet').hidden; // v116: the address bar can stay open while you type into the page
 const realInput = (el) => !!el && el !== kb && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? '') || el.isContentEditable) && !el.closest?.('#screen');
 function vvShrink() { // how much shorter the visible area is than the tallest we've seen at this width
   const vv = window.visualViewport; if (!vv) return 0;
@@ -267,7 +268,7 @@ window.visualViewport?.addEventListener('resize', layout);
 window.visualViewport?.addEventListener('scroll', layout);
 try { tg?.onEvent?.('viewportChanged', layout); tg?.onEvent?.('safeAreaChanged', () => { applyTheme(); layout(); }); tg?.onEvent?.('contentSafeAreaChanged', () => { applyTheme(); layout(); }); tg?.onEvent?.('themeChanged', applyTheme); } catch { /* old client */ }
 function toggleFit() { fit = fit === 'fit' ? 'fill' : 'fit'; pref.set('fit', fit); view.z = 1; view.x = view.y = 1e9; applyView(); if (fit === 'fill') { const bw = wrap.clientWidth, fb = fbSize(), b = baseSize(fb.w, fb.h, bw, wrap.clientHeight, fit); view.x = (bw - b.w) / 2; applyView(); } fitLabel(); toast(fit === 'fill' ? 'Fill height (drag to pan)' : 'Fit width'); }
-const fitLabel = () => { const b = menuBtn('fit'); if (b) { b.textContent = fit === 'fit' ? '⤢' : '⤡'; b.title = fit === 'fit' ? 'Fill' : 'Fit width'; } };
+const fitLabel = () => { const b = menuBtn('fit'); if (b) { b.classList.toggle('on', fit === 'fill'); b.title = fit === 'fit' ? 'Fill height' : 'Fit width'; } }; // v116 icon toolbar: state shown as lit
 
 // ---------- pointer: direct touch or trackpad cursor ----------
 function toEl(x, y) { const c = canvasRect(); return c ? { x: Math.max(0, Math.min(c.width - 1, x - c.left)), y: Math.max(0, Math.min(c.height - 1, y - c.top)) } : null; }
@@ -285,6 +286,33 @@ function keepCursorInView() {
   if (p.y < r.top + m) dy = r.top + m - p.y; else if (p.y > r.bottom - m) dy = r.bottom - m - p.y;
   if (dx || dy) { view.x += dx; view.y += dy; applyView(); }
 }
+// v116 (David): the cursor reaching the top or bottom edge keeps going: the zoomed view pans up/down while the finger
+// holds it there; when the whole screen already fits, the page under it scrolls (wheel) instead. Left/right stays as it was.
+let edgeT = null;
+const EDGE_BAND = 28;
+function edgeDir() {
+  const p = curClient(), r = wrap.getBoundingClientRect(), c = canvasRect(); if (!c) return 0;
+  const top = Math.max(r.top, c.top), bot = Math.min(r.bottom, c.bottom);
+  return p.y < top + EDGE_BAND ? -1 : p.y > bot - EDGE_BAND ? 1 : 0;
+}
+function edgeArm() { if (!edgeT && pointer === 'cursor' && edgeDir()) edgeT = setTimeout(edgeTick, 180); }
+function edgeTick() {
+  edgeT = null;
+  if (pointer !== 'cursor' || !rfb || !gestures.g || gestures.g.kind !== 'one') return;
+  const dir = edgeDir(); if (!dir) return;
+  const c = canvasRect(), fb = fbSize(), before = view.y, step = 16;
+  view.y -= dir * step; applyView();
+  const moved = view.y - before;
+  if (Math.abs(moved) > 0.5) { // the view moved: the cursor rides along to stay at the edge
+    cur.fy = Math.max(0, Math.min(fb.h - 1, cur.fy - moved * fb.h / (c?.height || 1))); drawCursor();
+    const q = toEl(...Object.values(curClient())); if (q && mode !== 'watch') rfb._handleMouseMove(q.x, q.y);
+    edgeT = setTimeout(edgeTick, 30);
+  } else { // nothing left to pan: scroll the page itself
+    const q = toEl(...Object.values(curClient()));
+    if (q && mode !== 'watch') { const m = dir < 0 ? 1 << 3 : 1 << 4; rfb._handleMouseButton(q.x, q.y, true, m); rfb._handleMouseButton(q.x, q.y, false, m); }
+    edgeT = setTimeout(edgeTick, 150);
+  }
+}
 const gestures = new Gestures({
   mode: pointer,
   at: () => curClient(),
@@ -292,7 +320,7 @@ const gestures = new Gestures({
   emit: (a) => {
     if (a.type === 'zoom') return zoomBy(a.factor, a.cx, a.cy);
     if (a.type === 'pan') { view.x += a.dx; view.y += a.dy; return applyView(); }
-    if (a.type === 'cursor') { const c = canvasRect(), fb = fbSize(); if (!c) return; cur.fx = Math.max(0, Math.min(fb.w - 1, cur.fx + a.dx * fb.w / c.width)); cur.fy = Math.max(0, Math.min(fb.h - 1, cur.fy + a.dy * fb.h / c.height)); drawCursor(); keepCursorInView(); const p = toEl(...Object.values(curClient())); if (p && rfb && mode !== 'watch' && !gestures.g?.dragging) rfb._handleMouseMove(p.x, p.y); return; }
+    if (a.type === 'cursor') { const c = canvasRect(), fb = fbSize(); if (!c) return; cur.fx = Math.max(0, Math.min(fb.w - 1, cur.fx + a.dx * fb.w / c.width)); cur.fy = Math.max(0, Math.min(fb.h - 1, cur.fy + a.dy * fb.h / c.height)); drawCursor(); keepCursorInView(); edgeArm(); const p = toEl(...Object.values(curClient())); if (p && rfb && mode !== 'watch' && !gestures.g?.dragging) rfb._handleMouseMove(p.x, p.y); return; }
     if (!rfb || mode === 'watch') return;
     const p = toEl(a.x, a.y); if (!p) return;
     if (a.type === 'move') rfb._handleMouseMove(p.x, p.y);
@@ -307,12 +335,11 @@ wrap.addEventListener('touchstart', (e) => {
   if (e.touches.length === 3) { gestures.reset(); toggleMenu(); return; } // three-finger tap: the orb's menu
   const t = e.touches[0];
   if (e.touches.length === 1) { swipe = t.clientY < 36 ? { y: t.clientY } : null; dodge({ x: t.clientX, y: t.clientY }); wakeOrb(); }
-  if (menuOpen) closeMenu();
-  closeSheets();
+  closeSheets(true); // v116: the toolbar and the address bar stay; Files/Sessions fold
   gestures.start(pts(e));
 }, { capture: true, passive: false });
 wrap.addEventListener('touchmove', (e) => { e.preventDefault(); e.stopPropagation(); if (swipe && e.touches[0].clientY - swipe.y > 40) { swipe = null; chipShow(3000); } gestures.move(pts(e)); }, { capture: true, passive: false });
-wrap.addEventListener('touchend', (e) => { e.preventDefault(); e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
+wrap.addEventListener('touchend', (e) => { e.preventDefault(); e.stopPropagation(); gestures.end(pts(e)); clearTimeout(edgeT); edgeT = null; }, { capture: true, passive: false });
 wrap.addEventListener('touchcancel', (e) => { e.stopPropagation(); gestures.end(pts(e)); }, { capture: true, passive: false });
 wrap.addEventListener('wheel', () => chipHide(), { passive: true });
 const chipHide = () => { $('chip').classList.add('gone'); };
@@ -338,7 +365,7 @@ function placeOrb(p, save = true) {
   if (menuOpen) positionMenu();
 }
 // v107: the faded (idle) orb still takes a tap: it used to turn off pointer events, so a tap on it went through to the page
-function wakeOrb() { orb.classList.remove('idle'); orb.style.pointerEvents = ''; clearTimeout(idleT); idleT = setTimeout(() => { if (!menuOpen) orb.classList.add('idle'); }, 3000); }
+function wakeOrb() { orb.classList.remove('idle'); menu.classList.remove('idle'); orb.style.pointerEvents = ''; clearTimeout(idleT); idleT = setTimeout(() => { orb.classList.add('idle'); menu.classList.add('idle'); }, menuOpen ? 4000 : 3000); } // v116: the open toolbar fades a little when idle, still tappable
 function dodge(tap) { if (!orbPos || menuOpen) return; const d = orbDodge(orbPos, tap, vpw(), vph(), orbOpts()); if (d) placeOrb(d); }
 let drag = null;
 orb.addEventListener('pointerdown', (e) => { e.preventDefault(); orb.setPointerCapture?.(e.pointerId); drag = { sx: e.clientX, sy: e.clientY, ox: orbPos.x, oy: orbPos.y, moved: false }; wakeOrb(); });
@@ -350,14 +377,14 @@ orb.addEventListener('pointermove', (e) => {
 });
 orb.addEventListener('pointerup', (e) => {
   if (!drag) return; const d = drag; drag = null; orb.classList.remove('dragging');
-  if (d.moved) { placeOrb({ x: d.ox + e.clientX - d.sx, y: d.oy + e.clientY - d.sy }); haptic('light'); }
-  else { toggleMenu(); chipShow(3000); } // v99: a tap on the orb shows the time chip
+  if (d.moved) { placeOrb({ x: d.ox + e.clientX - d.sx, y: d.oy + e.clientY - d.sy }); haptic('light'); if (pref.get('dock', 'open') === 'open') openMenu(); } // v116: the toolbar follows the orb
+  else { toggleMenu(); pref.set('dock', menuOpen ? 'open' : 'folded'); chipShow(3000); } // v99: a tap on the orb shows the time chip; v116 folds/unfolds the toolbar
   wakeOrb();
 });
 orb.addEventListener('pointercancel', () => { drag = null; orb.classList.remove('dragging'); placeOrb(orbPos, false); });
 function positionMenu() {
-  const n = menu.querySelectorAll('button').length;
-  const p = menuPlacement(orbPos, vpw(), vph(), n);
+  const n = [...menu.querySelectorAll('button')].filter((b) => !b.hidden).length;
+  const p = menuPlacement(orbPos, vpw(), vph(), n, { btn: 34 });
   menu.classList.toggle('vert', p.vert);
   menu.style.left = `${p.x}px`; menu.style.top = `${p.y}px`;
 }
@@ -368,13 +395,18 @@ menu.addEventListener('pointerdown', (e) => e.preventDefault()); // focus stays 
 menu.addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b || b.disabled) return;
   const a = b.dataset.act; haptic();
-  closeMenu(); // the row collapses after every action
+  // v116: the toolbar stays open (the orb folds it); only the overflow row folds back
+  if (a !== 'more') showMore(false);
   if (a === 'kb') toggleKb();
+  else if (a === 'up') { if (mode !== 'watch' && sess) $('filePick').click(); }
+  else if (a === 'size') { if (mode !== 'watch' && sess?.desktop) setSize(sizeNow.size === 'phone' ? 'desktop' : 'phone'); }
+  else if (a === 'full') toggleFull();
+  else if (a === 'more') showMore(!moreOpen);
   else if (a === 'ptr') togglePointer();
   else if (a === 'fit') toggleFit();
-  else if (a === 'nav') openNav();
+  else if (a === 'nav') { if ($('navSheet').hidden) openNav(); else closeSheets(); }
   else if (a === 'sess') openSessions();
-  else if (a === 'files') openFiles();
+  else if (a === 'files') { if ($('filesSheet').hidden) openFiles(); else closeSheets(true); }
   else if (a === 'new') openLauncher();
   else if (a === 'watch') setMode(mode === 'watch' ? 'control' : 'watch');
   else if (a === 'done') done();
@@ -382,9 +414,10 @@ menu.addEventListener('click', (e) => {
 
 // ---------- address bar + tabs (the worker runs each command within ~1.5 s) ----------
 let navPoll = null;
-function closeSheets() { for (const id of ['navSheet', 'sessSheet', 'filesSheet']) $(id).hidden = true; clearInterval(navPoll); navPoll = null; }
+function closeSheets(keepNav = false) { for (const id of keepNav ? ['sessSheet', 'filesSheet'] : ['navSheet', 'sessSheet', 'filesSheet']) $(id).hidden = true; if (!keepNav) { clearInterval(navPoll); navPoll = null; } navLabel(); }
+const navLabel = () => { const b = menuBtn('nav'); if (b) b.classList.toggle('on', !$('navSheet').hidden); menuBtn('files')?.classList.toggle('on', !$('filesSheet').hidden); };
 async function openNav() {
-  closeSheets(); $('navSheet').hidden = false; haptic('medium'); sizeBtnLabel();
+  closeSheets(); $('navSheet').hidden = false; navLabel(); haptic('medium'); sizeBtnLabel();
   await refreshTabs(); navPoll = setInterval(refreshTabs, 2000);
 }
 async function refreshTabs() {
@@ -673,7 +706,7 @@ function drawFiles() {
   }
 }
 async function openFiles() {
-  closeSheets(); if (menuOpen) closeMenu(); $('filesSheet').hidden = false; haptic('medium');
+  closeSheets(); $('filesSheet').hidden = false; menuBtn('files')?.classList.add('on'); haptic('medium');
   $('uploadBtn').disabled = mode === 'watch';
   drawFiles();
   try { renderFiles(await post('screen-files', { task: sess.task })); } catch (e) { toast(e.message); }
@@ -737,3 +770,24 @@ async function start() {
   await openScreen(task);
 }
 start();
+
+// ---------- v116: full screen (an option, not forced), the toolbar's overflow, the toolbar open on start ----------
+let moreOpen = false;
+function showMore(on) { moreOpen = on; for (const b of menu.querySelectorAll('.x')) b.hidden = !on; menuBtn('more')?.classList.toggle('on', on); if (menuOpen) positionMenu(); }
+const isFull = () => !!(tg?.isFullscreen || document.fullscreenElement);
+const fullLabel = () => { const b = menuBtn('full'); if (b) { b.classList.toggle('on', isFull()); b.title = isFull() ? 'Exit full screen' : 'Full screen'; } };
+function toggleFull() {
+  try {
+    if (tg?.requestFullscreen && tg?.isVersionAtLeast?.('8.0')) { if (tg.isFullscreen) tg.exitFullscreen(); else tg.requestFullscreen(); }
+    else if (document.fullscreenElement) document.exitFullscreen?.();
+    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => toast('Full screen needs a newer Telegram'));
+    else toast('Full screen needs a newer Telegram');
+  } catch { toast('Full screen needs a newer Telegram'); }
+  pref.set('full', isFull() ? 'off' : 'on');
+  setTimeout(() => { fullLabel(); layout(); }, 350);
+}
+try { tg?.onEvent?.('fullscreenChanged', () => { fullLabel(); layout(); }); tg?.onEvent?.('fullscreenFailed', () => toast('Full screen is not available here')); } catch { /* old client */ }
+document.addEventListener('fullscreenchange', () => { fullLabel(); layout(); });
+// the toolbar opens with the orb unless David folded it last time
+new MutationObserver(() => { if (!orb.hidden && !menuOpen && pref.get('dock', 'open') === 'open' && !menu.dataset.autod) { menu.dataset.autod = '1'; openMenu(); } if (orb.hidden) { delete menu.dataset.autod; if (menuOpen) closeMenu(); } fullLabel(); })
+  .observe(orb, { attributes: true, attributeFilter: ['hidden'] });

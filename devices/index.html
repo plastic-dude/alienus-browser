@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org; connect-src https://*.supabase.co; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
 <title>Alienus devices</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="devices.css?v=111">
+<link rel="stylesheet" href="devices.css?v=116">
 </head>
 <body>
 <main>
@@ -17,6 +17,23 @@
     <h2>Add a device</h2>
     <div class="seg" id="plats"><button data-p="iphone" type="button">iPhone</button><button data-p="android" type="button">Android</button><button data-p="windows" type="button">Windows laptop</button></div>
     <p class="hint" id="ctxLine"></p>
+    <h2>⚡ Alienus Actions</h2>
+    <p class="hint">Lets Alienus set alarms, reminders, calendar events and timers, open links and copy text on this iPhone. Alienus says “queued” first and sends ✅ once your phone has done it.</p>
+    <p class="hint" id="actLine"></p>
+    <button id="instActions" class="primary wide" type="button">⚡ Install “Alienus Actions”</button>
+    <div id="actSetup" hidden>
+      <ol class="guide"><li>Your Actions link was copied. In Shortcuts tap <b>Add Shortcut</b>, and when it asks for your Alienus Actions link: tap the box → <b>Paste</b> → Done.</li></ol>
+      <div class="copy"><code id="actUrl"></code><button type="button" data-copy="actUrl">Copy</button></div>
+      <p class="hint"><a href="#" id="actScheme">Open in the Shortcuts app instead</a></p>
+    </div>
+    <div id="autoSteps"></div>
+    <h2>Phone context <span class="hint">(optional, off by default)</span></h2>
+    <p class="hint">When on, Alienus Actions also sends these each time it runs, so Alienus can answer “what's on today?”. Turning one off deletes what was sent.</p>
+    <div class="list" id="ctxSwitches">
+      <label class="item sw"><span class="t"><b>Calendar</b><span>your next 12 events</span></span><input type="checkbox" data-ctx="calendar"></label>
+      <label class="item sw"><span class="t"><b>Battery</b><span>level only</span></span><input type="checkbox" data-ctx="battery"></label>
+      <label class="item sw"><span class="t"><b>Clipboard</b><span>what you last copied</span></span><input type="checkbox" data-ctx="clipboard"></label>
+    </div>
     <p class="hint">New: the iPhone shortcut installs with one tap (any file, several photos, HEIC, up to 25 MB, smarter replies). Tap iPhone above to get it with a fresh link; your current shortcut keeps working.</p>
   </section>
   <section id="setupView" hidden>
@@ -34,6 +51,6 @@
   </section>
   <p id="note" class="note" hidden></p>
 </main>
-<script type="module" src="devices.js?v=111"></script>
+<script type="module" src="devices.js?v=116"></script>
 </body>
 </html>

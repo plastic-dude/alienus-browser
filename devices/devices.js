@@ -20,6 +20,11 @@ async function load() {
     el.querySelector('button').addEventListener('click', () => { const go = async (ok) => { if (!ok) return; await post('dev-revoke', { id: d.id }); haptic('success'); load(); }; try { tg.showConfirm(`Revoke ${d.name}? Its shortcut stops working.`, go); } catch { go(confirm('Revoke?')); } });
     L.appendChild(el);
   }
+  // v116 Alienus Actions + phone context
+  $('actLine').textContent = j.actions_last_run ? `Alienus Actions last ran: ${new Date(j.actions_last_run).toLocaleString()}` : 'Not set up yet: install it, then add the automation below.';
+  $('autoSteps').innerHTML = (j.automation || []).map((s) => `<h3>${esc(s.title)}</h3><ol>${s.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`).join('');
+  actInstall = j.actions_install;
+  for (const c of document.querySelectorAll('[data-ctx]')) { c.checked = !!(j.ctx || {})[c.dataset.ctx]; c.onchange = async () => { try { const r = await post('dev-ctx', { field: c.dataset.ctx, on: c.checked }); c.checked = !!r.ctx[c.dataset.ctx]; note(c.checked ? `${c.dataset.ctx} sharing on` : `${c.dataset.ctx} sharing off (deleted)`); haptic('success'); } catch (e) { c.checked = !c.checked; note(e.message, true); } }; }
   $('ctxLine').textContent = j.phone_context_at ? `Last calendar/reminders push from your iPhone: ${new Date(j.phone_context_at).toLocaleString()}` : '';
 }
 for (const b of document.querySelectorAll('#plats button')) b.addEventListener('click', async () => {
@@ -78,3 +83,18 @@ function oneTap(j) {
     $('instAnd').onclick = () => { haptic(); open(j.android_import.link); };
   }
 }
+
+// v116: ⚡ Alienus Actions: a fresh key for it, its link copied, then the signed shortcut opens (Shortcuts asks for the link once).
+let actInstall = null;
+$('instActions').addEventListener('click', async () => {
+  haptic();
+  try {
+    const j = await post('dev-add', { platform: 'iphone', purpose: 'actions' });
+    $('actUrl').textContent = j.actions; $('actSetup').hidden = false; wireCopy();
+    const ok = await copyText(j.actions);
+    note(ok ? 'Actions link copied. Opening the shortcut…' : 'Tap Copy, then open the shortcut.', !ok);
+    const inst = j.actions_install || actInstall;
+    $('actScheme').onclick = async (e) => { e.preventDefault(); await copyText(j.actions); location.href = inst.scheme; };
+    if (ok) setTimeout(() => open(inst.file), 350);
+  } catch (e) { haptic('error'); note(e.message, true); }
+});

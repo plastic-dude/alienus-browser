@@ -119,3 +119,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .file .s { color: rgba(255,255,255,.55); font-size: 11px; white-space: nowrap; }
 .file button { height: 30px; padding: 0 9px; border: 0; border-radius: 9px; background: rgba(255,255,255,.14); color: #fff; font-size: 12px; }
 #signupBar { bottom: calc(var(--kb) + 106px + env(safe-area-inset-bottom)); }
+/* v116 Manus-style toolbar: slim, icon-only, stays open beside the orb (drag the orb to move it, tap it to fold) */
+#menu.dock { gap: 0; padding: 2px; border-radius: 19px; transition: opacity .35s; }
+#menu.dock.idle { opacity: .55; }
+#menu.dock button { width: 34px; height: 34px; font-size: 16px; color: #fff; }
+#menu.dock button svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+#menu.dock button.on { background: rgba(255,255,255,.24); box-shadow: inset 0 0 0 1px rgba(255,255,255,.28); }
+#menu.dock button[data-act="watch"].on { background: rgba(80,170,255,.42); }
+#menu.dock button[data-act="done"] { color: #ff8a8a; }
+#menu.dock button[hidden] { display: none; }
+@media (orientation: landscape) and (max-height: 500px) { #navSheet { left: 50%; right: auto; width: min(640px, calc(100vw - 16px)); transform: translateX(-50%); padding: 6px; } #navSheet #tabs { max-height: 30vh; overflow: auto; } }
+#menu.dock, #orb { z-index: 13; } /* v116: the toolbar stays reachable above the address bar and the sheets */

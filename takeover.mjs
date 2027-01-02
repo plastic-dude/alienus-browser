@@ -130,6 +130,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   // the quick tunnel needs a few seconds before its DNS name answers
   let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
   timing.ready_ms = Date.now() - t0;
-  const rebind = async (disp) => { const t = Date.now(); const down = await vncDown(); timing.server = await startVnc(disp); return { server: timing.server, down, display: disp, alive: vncProc ? vncProc.exitCode === null : false, ms: Date.now() - t }; }; // v109
+  const vncPs = () => { try { return String(spawnSync('sh', ['-c', "ps -eo pid,ppid,args | grep -E 'vnc' | grep -v grep | cut -c1-90"], { encoding: 'utf8', timeout: 3000 }).stdout ?? '').trim().split('\n').slice(0, 6); } catch { return []; } };
+  const rebind = async (disp) => { const t = Date.now(); const before = vncPs(); const pid = vncProc?.pid ?? null; const down = await vncDown(); const mid = vncPs(); timing.server = await startVnc(disp); return { server: timing.server, down, display: disp, alive: vncProc ? vncProc.exitCode === null : false, ms: Date.now() - t, pid, ...(down !== 'down' ? { before, mid, after: vncPs() } : {}) }; }; // v109
   return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing, rebind };
 }

@@ -105,7 +105,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
     try { v.kill('SIGTERM'); } catch { /* gone */ }
     for (let i = 0; i < 30 && v.exitCode === null && v.signalCode === null; i++) await sleep(100);
     if (v.exitCode === null && v.signalCode === null) { try { v.kill('SIGKILL'); } catch { /* gone */ } await sleep(200); }
-    if (!(await portFree())) { spawnSync('sh', ['-c', `pkill -TERM -f -- '-rfbport ${VNC_PORT}( |$)' ; sleep 0.5; pkill -KILL -f -- '-rfbport ${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 5000 }); } // a forked wrapper child
+    if (!(await portFree())) { spawnSync('sh', ['-c', `pkill -TERM -f -- 'rfbport[ =]${VNC_PORT}( |$)' ; sleep 0.5; pkill -KILL -f -- 'rfbport[ =]${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 5000 }); } // a forked wrapper child
     for (let i = 0; i < 30 && !(await portFree()); i++) await sleep(100); // the new server must get the port, not find the old one answering
     return (await portFree()) ? 'down' : 'port still busy';
   };
@@ -115,7 +115,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   const br = await bridge(path, state);
   // v103: the quick tunnel is asked for up to twice: QUIC first, then HTTP/2 (UDP to Cloudflare's edge can be refused on a
   // runner). The reason cloudflared gave (URLs stripped, nothing secret) goes into the error so a failure is explained.
-  const stop = () => { state.closed = true; br.close(); for (const p of [...procs, vncProc]) { try { p?.kill('SIGTERM'); } catch { /* gone */ } } try { spawnSync('sh', ['-c', `pkill -TERM -f -- '-rfbport ${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 3000 }); } catch { /* none */ } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
+  const stop = () => { state.closed = true; br.close(); for (const p of [...procs, vncProc]) { try { p?.kill('SIGTERM'); } catch { /* gone */ } } try { spawnSync('sh', ['-c', `pkill -TERM -f -- 'rfbport[ =]${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 3000 }); } catch { /* none */ } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
   let host = null; const why = [];
   for (const proto of ['quic', 'http2']) {
     const cf = spawn(tools.cloudflared, ['tunnel', '--no-autoupdate', '--protocol', proto, '--url', `http://127.0.0.1:${BRIDGE_PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });

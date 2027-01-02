@@ -239,7 +239,9 @@ async function runUpload(c) {
     try {
       const r = await fetch(f.url, { signal: AbortSignal.timeout(180_000) });
       if (!r.ok) throw new Error(`storage ${r.status}`);
-      const path = `/tmp/bw-up/${Date.now()}-${safeName(f.name)}`;
+      // v109: each file in its own folder so the page sees its real name (a "1798…-photo.jpg" prefix showed on sites)
+      const dir = `/tmp/bw-up/${Date.now()}-${crypto.randomBytes(3).toString('hex')}`; fs.mkdirSync(dir, { recursive: true }); try { fs.chmodSync(dir, 0o755); } catch { /* fine */ }
+      const path = `${dir}/${safeName(f.name)}`;
       fs.writeFileSync(path, Buffer.from(await r.arrayBuffer())); try { fs.chmodSync(path, 0o644); } catch { /* fine */ }
       got.push({ id: f.id, name: safeName(f.name), path, at: Date.now() });
     } catch (e) { UPLOAD_NOTES.push({ id: f.id, state: 'failed', note: `${safeName(f.name)}: ${String(e?.message ?? e).slice(0, 100)}`, at: new Date().toISOString() }); }

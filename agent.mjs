@@ -10,6 +10,7 @@ import { chromium } from 'patchright';
 import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
 import { startTakeover } from './takeover.mjs';
 import { ensureExit, healthReport, ipOf, proxyFor, tzOf, untried } from './exits.mjs';
+import { androidChrome, androidFirefox, chromeMajor, chromePhoneArgs, cleanScreen, ffwkPhoneOpts, FILE_MAX, mimeOf, pageMetrics, physSize, safeName, uploadTarget } from './phone.mjs';
 
 // v99: when this machine's job started (setup before node — npm, Chrome, apt — counted generously), for GitHub's 6 h limit
 const JOB_T0 = Date.now() - 6 * 60_000;
@@ -84,6 +85,165 @@ export function sandboxWrapper(exe, user = SANDBOX_USER) {
   fs.mkdirSync('/tmp/bw-dl', { recursive: true }); fs.chmodSync('/tmp/bw-dl', 0o1777);
   return w;
 }
+// ---------- v109 phone-fit screen, downloads to the phone, uploads from the phone ----------
+const ORIG_X = { display: process.env.DISPLAY, xauth: process.env.XAUTHORITY }; // xvfb-run's 1440x900 screen
+let OWN_X = null, TK = null, PHONE_FIT = null, SIZE_SEQ = 0;
+const FIT_SESS = new WeakMap();
+/** Chrome's version -> a phone Chrome profile (UA + client hints). null = not a phone or mobile look off. */
+function phoneChromeProfile(exe) {
+  if (cfg.mobile === false) return null;
+  let line = '';
+  try { line = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 8000 }).stdout ?? ''; } catch { /* no exe */ }
+  const full = (String(line).match(/(\d+\.\d+\.\d+\.\d+)/) ?? [])[1];
+  return androidChrome(chromeMajor(line) ?? '140', full);
+}
+/** Each page of a desktop: downloads go to the phone, a file request asks the phone (desktop only), phone metrics (Chrome). */
+async function hookPage(p) {
+  if (!cfg?.desktop || p.__bwHooked) return; p.__bwHooked = true;
+  p.on('download', (d) => saveDownload(d).catch((e) => log('download', e?.message)));
+  p.on('filechooser', (fc) => onChooser(p, fc).catch((e) => log('chooser', e?.message)));
+  if (PHONE_FIT) await fitPage(p).catch((e) => log('fit', e?.message));
+}
+async function fitPage(p) {
+  const f = PHONE_FIT; if (!f) return;
+  const s = await ctx.newCDPSession(p);
+  FIT_SESS.set(p, s); // the overrides last while this session is attached
+  await s.send('Emulation.setDeviceMetricsOverride', pageMetrics(f.screen, f.mobile));
+  if (f.mobile && f.ua) {
+    await s.send('Emulation.setUserAgentOverride', { userAgent: f.ua.ua, platform: f.ua.platform, userAgentMetadata: f.ua.metadata, acceptLanguage: 'en-US,en;q=0.9' });
+    await s.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  }
+}
+/** Our own X screen of w x h device pixels (the screen server follows it). */
+async function useDisplay(w, h) {
+  for (let n = 91; n < 120; n++) {
+    if (fs.existsSync(`/tmp/.X11-unix/X${n}`) || fs.existsSync(`/tmp/.X${n}-lock`)) continue;
+    const { spawn } = await import('node:child_process');
+    const x = spawn('Xvfb', [`:${n}`, '-screen', '0', `${w}x${h}x24`, '-ac', '-nolisten', 'tcp'], { stdio: 'ignore' });
+    for (let i = 0; i < 60 && !fs.existsSync(`/tmp/.X11-unix/X${n}`); i++) await sleep(100);
+    if (!fs.existsSync(`/tmp/.X11-unix/X${n}`)) { try { x.kill('SIGTERM'); } catch { /* gone */ } continue; }
+    await sleep(150);
+    const prev = OWN_X; OWN_X = { proc: x, n };
+    process.env.DISPLAY = `:${n}`; delete process.env.XAUTHORITY;
+    return prev;
+  }
+  throw new Error('no free X display');
+}
+function origDisplay() { const prev = OWN_X; OWN_X = null; process.env.DISPLAY = ORIG_X.display; if (ORIG_X.xauth) process.env.XAUTHORITY = ORIG_X.xauth; return prev; }
+const killX = (x) => { if (x?.proc) try { x.proc.kill('SIGTERM'); } catch { /* gone */ } };
+/** The screen for the size asked (before the browser starts). */
+async function sizeDisplay() {
+  const ph = cfg.size === 'phone' ? physSize('phone', cfg.screen) : null;
+  if (ph && ph.w !== 1440) return useDisplay(ph.w, ph.h);
+  return OWN_X ? origDisplay() : null;
+}
+/** v109 live re-fit: the same browser profile reopens at the new size with its sign-ins and tabs; the screen server moves. */
+async function resizeDesktop(c) {
+  if (!cfg.desktop) return;
+  const st = await ctx.storageState().catch(() => null);
+  const tl = await tabList().catch(() => []);
+  cfg.size = c.size === 'phone' ? 'phone' : 'desktop'; cfg.screen = c.size === 'phone' ? cleanScreen(c.screen) : null;
+  const t0 = Date.now();
+  await ctx.close().catch(() => {}); ctx = null;
+  const old = await sizeDisplay();
+  if (TK) await TK.rebind(process.env.DISPLAY).catch((e) => log('rebind', e?.message));
+  killX(old);
+  if (st) cfg.storage = JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) });
+  await openBrowser();
+  await restoreTabsNow({ urls: tl.map((t) => t.url || 'about:blank'), active: Math.max(0, tl.findIndex((t) => t.active)) });
+  SIZE_SEQ = Number(c.seq) || SIZE_SEQ;
+  log('resized', cfg.size, Date.now() - t0, 'ms');
+}
+// v109 sign-up help: a registration / verification page on the machine's own IP gets a one-tap "Use WARP" in the Mini App
+let SIGNUP = null, signupAt = 0;
+const SIGNUP_JS = () => {
+  const t = (document.body?.innerText || '').slice(0, 5000).toLowerCase();
+  const pw = document.querySelectorAll('input[type=password]').length;
+  const code = document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i], input[id*="otp" i]');
+  if (code && /verif|code|otp|confirm/.test(t)) return 'code';
+  if (pw && /sign ?up|create (an |your )?account|register|join (now|free)|confirm password|repeat password/.test(t)) return 'signup';
+  return null;
+};
+async function signupCheck() {
+  if (!cfg.desktop || Date.now() - signupAt < 8000) return; signupAt = Date.now();
+  if (cfg.exit !== 'actions-direct') { SIGNUP = null; return; }
+  const k = await Promise.race([page.evaluate(SIGNUP_JS).catch(() => null), sleep(1500).then(() => null)]);
+  SIGNUP = k ? { site: siteOfUrl(page.url()), kind: k, at: SIGNUP?.site === siteOfUrl(page.url()) ? SIGNUP.at : new Date().toISOString() } : null;
+}
+/** v109: move a running desktop to another exit (same profile, sign-ins and tabs; the browser reopens on it). */
+async function switchExitLive(c) {
+  if (!cfg.desktop || !c.exit || c.exit === cfg.exit) return;
+  const st = await ctx.storageState().catch(() => null);
+  const tl = await tabList().catch(() => []);
+  const prev = cfg.exit;
+  if (!(await useExit(c.exit))) { UPLOAD_NOTES.push({ id: 'exit', state: 'failed', note: `${c.exit === 'actions-warp' ? 'WARP' : c.exit} didn't come up; still on ${prev === 'actions-direct' ? "the machine's own IP" : prev}`, at: new Date().toISOString() }); return; }
+  await ctx.close().catch(() => {}); ctx = null;
+  if (st) cfg.storage = JSON.stringify({ cookies: st.cookies, origins: (st.origins ?? []).slice(0, 10) });
+  await openBrowser();
+  await restoreTabsNow({ urls: tl.map((t) => t.url || 'about:blank'), active: Math.max(0, tl.findIndex((t) => t.active)) });
+  SIGNUP = null;
+  UPLOAD_NOTES.push({ id: 'exit', state: 'set', note: `Now on ${c.exit === 'actions-warp' ? 'WARP' : c.exit}${cfg.ip ? ` (${cfg.ip})` : ''}. Tip: many sites refuse throwaway inboxes; a Gmail address gets codes through.`, at: new Date().toISOString() });
+}
+// downloads: the machine puts the file straight into private storage (one-time URL); the phone gets Save / Open / To chat
+async function saveDownload(d) {
+  fs.mkdirSync('/tmp/bw-dl-out', { recursive: true });
+  const name = safeName(d.suggestedFilename());
+  const path = `/tmp/bw-dl-out/${Date.now()}-${name}`;
+  await d.saveAs(path);
+  const size = fs.statSync(path).size;
+  if (size > FILE_MAX) { UPLOAD_NOTES.push({ id: 'dl', state: 'failed', note: `${name} is ${(size / 1048576).toFixed(0)} MB; files up to 50 MB reach the phone`, at: new Date().toISOString() }); return; }
+  const r = await call('file_put', { name, size, mime: mimeOf(name) });
+  if (!r?.url || !r?.id) { UPLOAD_NOTES.push({ id: 'dl', state: 'failed', note: `${name}: ${String(r?.error ?? 'no upload link').slice(0, 100)}`, at: new Date().toISOString() }); return; }
+  let ok = false, note = '';
+  try { const res = await fetch(r.url, { method: 'PUT', body: fs.readFileSync(path), headers: { 'content-type': mimeOf(name), 'x-upsert': 'false' }, signal: AbortSignal.timeout(180_000) }); ok = res.ok; if (!ok) note = `storage ${res.status}`; }
+  catch (e) { note = String(e?.message ?? e).slice(0, 100); }
+  await call('file_done', { id: r.id, ok, note });
+  try { fs.rmSync(path, { force: true }); } catch { /* gone */ }
+}
+// uploads: a page's file request waits for the phone; phone files go into it (or the page's only file field, or wait)
+let CHOOSER = null, STAGED = [], UPLOAD_NOTES = [];
+async function onChooser(p, fc) {
+  const accept = await fc.element().getAttribute('accept').catch(() => '') ?? '';
+  if (STAGED.length && Date.now() - STAGED[0].at < 10 * 60_000) { // phone files already waiting for this request
+    const files = fc.isMultiple() ? STAGED.map((f) => f.path) : [STAGED[STAGED.length - 1].path];
+    await fc.setFiles(files); UPLOAD_NOTES.push(...STAGED.map((f) => ({ id: f.id, state: 'set', note: `${f.name} went into the page's upload`, at: new Date().toISOString() }))); STAGED = []; CHOOSER = null; return;
+  }
+  CHOOSER = { fc, page: p, at: Date.now(), multiple: fc.isMultiple(), accept: String(accept).slice(0, 120), site: siteOfUrl(p.url()) };
+}
+async function runUpload(c) {
+  const files = Array.isArray(c.files) ? c.files : c.file ? [c.file] : [];
+  fs.mkdirSync('/tmp/bw-up', { recursive: true }); try { fs.chmodSync('/tmp/bw-up', 0o1777); } catch { /* not owner */ }
+  const got = [];
+  for (const f of files.slice(0, 10)) {
+    try {
+      const r = await fetch(f.url, { signal: AbortSignal.timeout(180_000) });
+      if (!r.ok) throw new Error(`storage ${r.status}`);
+      const path = `/tmp/bw-up/${Date.now()}-${safeName(f.name)}`;
+      fs.writeFileSync(path, Buffer.from(await r.arrayBuffer())); try { fs.chmodSync(path, 0o644); } catch { /* fine */ }
+      got.push({ id: f.id, name: safeName(f.name), path, at: Date.now() });
+    } catch (e) { UPLOAD_NOTES.push({ id: f.id, state: 'failed', note: `${safeName(f.name)}: ${String(e?.message ?? e).slice(0, 100)}`, at: new Date().toISOString() }); }
+  }
+  if (!got.length) return;
+  const act = liveTabs().includes(page) ? page : page;
+  const inputs = CHOOSER ? 0 : await act.locator('input[type=file]').count().catch(() => 0);
+  const where = uploadTarget({ chooserAt: CHOOSER?.at, fileInputs: inputs });
+  const stamp = new Date().toISOString();
+  if (where === 'chooser') {
+    const fc = CHOOSER.fc; const many = CHOOSER.multiple; CHOOSER = null;
+    await fc.setFiles(many ? got.map((g) => g.path) : [got[got.length - 1].path]);
+    UPLOAD_NOTES.push(...got.map((g) => ({ id: g.id, state: 'set', note: `${g.name} went into the page's upload`, at: stamp })));
+  } else if (where === 'input') {
+    const el = act.locator('input[type=file]').first();
+    const many = await el.getAttribute('multiple').then((v) => v !== null).catch(() => false);
+    await el.setInputFiles(many ? got.map((g) => g.path) : [got[got.length - 1].path]);
+    UPLOAD_NOTES.push(...got.map((g) => ({ id: g.id, state: 'set', note: `${g.name} went into the page's file field`, at: stamp })));
+  } else {
+    STAGED = got;
+    UPLOAD_NOTES.push(...got.map((g) => ({ id: g.id, state: 'staged', note: `${g.name} is on the desktop: tap the page's upload button and it goes in`, at: stamp })));
+  }
+}
+const chooserView = () => CHOOSER && Date.now() - CHOOSER.at < 10 * 60_000 ? { multiple: CHOOSER.multiple, accept: CHOOSER.accept, at: new Date(CHOOSER.at).toISOString(), site: CHOOSER.site } : null;
+
 async function openBrowser(fresh = false) {
   if (ctx) await ctx.close().catch(() => {});
   const dir = `/tmp/bw-profile-${process.pid}-${fresh ? Date.now() : 'main'}`;
@@ -91,8 +251,12 @@ async function openBrowser(fresh = false) {
   const proxy = pu ? (() => { const u = new URL(pu); return { server: `${u.protocol}//${u.host}`, username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) }; })() : proxyFor(cfg.exit); // v93: the exit this run uses
   // Real Google Chrome when the workflow installed it (Patchright's advice for the least detectable setup), else the bundled
   // Chromium. No custom user agent: the browser's own UA, with a timezone that matches the machine's IP and one locale.
+  // v109: a phone desktop: kiosk Chrome at the phone's area on a 2x screen, each page with that area's device metrics
+  const phone = cfg.desktop && cfg.size === 'phone' ? cleanScreen(cfg.screen) : null;
+  const pref0 = cfg.engine_pref;
+  const chromePhone = phone && pref0 !== 'firefox' && pref0 !== 'webkit' ? phoneChromeProfile(pref0 === 'chromium' ? chromium.executablePath() : '/opt/google/chrome/chrome') : null;
   const opts = { proxy, headless: false, viewport: null, // a real window size (xvfb screen), no headless tells
-    args: ['--window-size=1440,900', '--window-position=0,0', '--lang=en-US', '--disable-dev-shm-usage'],
+    args: phone ? chromePhoneArgs(phone, chromePhone?.ua ?? null) : ['--window-size=1440,900', '--window-position=0,0', '--lang=en-US', '--disable-dev-shm-usage'],
     locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, permissions: [] };
   ctx = null;
   // v95 launcher: David picks the browser. Firefox and WebKit come from plain Playwright (same version; the container
@@ -101,7 +265,8 @@ async function openBrowser(fresh = false) {
   if (pref === 'firefox' || pref === 'webkit') {
     try {
       const pw = await import('playwright');
-      const launching = pw[pref].launchPersistentContext(dir, { proxy, headless: false, viewport: { width: 1440, height: 860 }, locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, timeout: 60_000 });
+      const ph = phone ? ffwkPhoneOpts(pref, phone, { mobile: cfg.mobile !== false, ua: cfg.mobile !== false ? (pref === 'webkit' ? pw.devices['iPhone 15']?.userAgent : androidFirefox(pw.devices['Desktop Firefox']?.userAgent)) : undefined, env: process.env }) : null; // v109
+      const launching = pw[pref].launchPersistentContext(dir, { proxy, headless: false, viewport: { width: 1440, height: 860 }, locale: 'en-US', timezoneId: cfg.tz, acceptDownloads: true, timeout: 60_000, ...(ph ?? {}) });
       ctx = await Promise.race([launching, sleep(75_000).then(() => { throw new Error('start timed out after 75 s'); })]);
       cfg.engine = pref;
     } catch (e) { log('engine', pref, e?.message); cfg.engine_error = `${pref} did not start (${String(e?.message ?? e).split('\n')[0].slice(0, 120)}); using Chrome`; ctx = null; }
@@ -128,7 +293,10 @@ async function openBrowser(fresh = false) {
   }
   page = ctx.pages()[0] ?? await ctx.newPage();
   tabs = [page];
-  ctx.on('page', (p) => { tabs.push(p); });
+  ctx.on('page', (p) => { tabs.push(p); hookPage(p); });
+  PHONE_FIT = phone && (cfg.engine === 'chrome' || cfg.engine === 'chromium') ? { screen: phone, mobile: cfg.mobile !== false, ua: chromePhone } : null;
+  for (const p of ctx.pages()) await hookPage(p);
+  cfg.ran_size = phone ? 'phone' : 'desktop';
   // restore localStorage for saved origins lazily on first visit
   page.on('domcontentloaded', async () => {
     for (const o of cfg.origins ?? []) if (page.url().startsWith(o.origin) && !o.done) {
@@ -383,6 +551,10 @@ export async function tabList() {
 }
 /** One command from the Mini App: goto / back / forward / reload / newtab / switch / close / home. */
 export async function runNav(c) {
+  if (c.op === 'size') return resizeDesktop(c); // v109
+  if (c.op === 'upload') return runUpload(c);
+  if (c.op === 'chooser') { CHOOSER = null; return; }
+  if (c.op === 'exit') return switchExitLive(c);
   const list = liveTabs();
   const act = list.includes(page) ? page : (list[list.length - 1] ?? page);
   const nav = (p, url) => p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
@@ -422,7 +594,8 @@ async function takeover(why, mode = 'control', o = {}) {
   try { tk = early ? await early.catch(() => startTakeover()) : await startTakeover(); }
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e), minutes: 0 }; } // v103: minutes 0 (was undefined: NaN deadline and a "NaN min" summary)
   const started = Date.now();
-  const r = await call('takeover_ready', { ...tk.secrets, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, sandbox: cfg.sandbox ?? null, sandbox_error: cfg.sandbox_error ?? null, timing: tk.timing ?? null, boot: bootMarks(), exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  TK = tk;
+  const r = await call('takeover_ready', { ...tk.secrets, size: cfg.desktop ? (cfg.ran_size ?? 'desktop') : undefined, screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : undefined, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, sandbox: cfg.sandbox ?? null, sandbox_error: cfg.sandbox_error ?? null, timing: tk.timing ?? null, boot: bootMarks(), exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
   const idleMs = (cfg.idle_minutes ?? 30) * 60_000, jobMs = (cfg.job_minutes ?? 360) * 60_000;
   let migAt = cfg.desktop && cfg.migrate_at_minutes ? cfg.migrate_at_minutes * 60_000 : null, migrating = false;
@@ -435,7 +608,9 @@ async function takeover(why, mode = 'control', o = {}) {
       let thumb; // v95 session switcher: a small picture of each desktop every ~30 s
       if (cfg.desktop && Date.now() - lastThumb > 30_000) { lastThumb = Date.now(); thumb = (await page.screenshot({ type: 'jpeg', quality: 18, timeout: 5000 }).catch(() => null))?.toString('base64'); }
       if (tk.state.conns > 0) lastActive = Date.now();
-      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb });
+      if (cfg.desktop) await signupCheck().catch(() => {});
+      const notes = UPLOAD_NOTES.splice(0); // v109: the real size, the page's open file request, what happened to phone files
+      const p = await call('takeover_poll', { connected: tk.state.conns > 0, ever: tk.state.everConnected, url: page.url(), tabs: await tabList().catch(() => []), ack, thumb, ...(cfg.desktop ? { size: cfg.ran_size ?? 'desktop', screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : null, size_seq: SIZE_SEQ, chooser: chooserView(), signup: SIGNUP, exit: cfg.exit, ip: cfg.ip ?? null, ...(notes.length ? { upload_notes: notes } : {}) } : {}) });
       for (const c of p.cmds ?? []) { if (Number(c.seq) <= ack) continue; try { await runNav(c); } catch (e) { log('nav', e?.message); } ack = Number(c.seq); lastActive = Date.now(); }
       for (const k of ['input_at', 'app_at']) { const v = Date.parse(p[k] ?? '') || 0; if (v && v <= Date.now() + 5000) lastActive = Math.max(lastActive, Math.min(v, Date.now())); }
       if (p.stop) { outcome = 'stopped'; break; }
@@ -454,7 +629,7 @@ async function takeover(why, mode = 'control', o = {}) {
       if (now - lastActive >= idleMs) { outcome = 'idle'; break; } // Mini App closed and no input for 30 min
     }
   } else outcome = 'refused';
-  tk.stop();
+  tk.stop(); TK = null;
   // his tabs: follow the newest one he used
   page = tabs.filter((t) => !t.isClosed()).slice(-1)[0] ?? page;
   const after = await captchaNow();
@@ -618,6 +793,7 @@ async function main() {
   const tExit = Date.now();
   // v107: a desktop starts its screen server and quick tunnel now, beside the exit and browser start (they only need the
   // X display); the screen-ready call still waits for the browser. The tunnel was 10-26 s of every launch.
+  if (cfg.desktop && cfg.size === 'phone') await sizeDisplay().catch((e) => { cfg.size = 'desktop'; cfg.size_error = String(e?.message ?? e).slice(0, 120); }); // v109: the phone's screen, before the screen server starts on it
   if (cfg.desktop && cfg.takeover) { EARLY_TK = startTakeover(); EARLY_TK.catch(() => {}); }
   let exitErr = null; // v103: a picked exit that didn't come up is said, never silently swapped
   if (want && want !== 'actions-direct' && !(await useExit(want))) { cfg.exit = 'actions-direct'; exitErr = `${want === 'actions-warp' ? 'WARP' : want === 'actions-tor' ? 'Tor' : want} didn't come up; using the machine's own IP`; }

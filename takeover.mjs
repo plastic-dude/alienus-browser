@@ -78,28 +78,32 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   // on x11vnc to 5.5 fps at 3 Mbit/s and 32 fps at 20 Mbit/s, and a keystroke came back in RTT+15 ms instead of RTT+40-60.
   // Its password file holds the full and the view-only password (vncpasswd -f); it is re-read on every (re)connect, so it
   // stays until the session ends. x11vnc stays as the fallback.
-  let server = null;
-  if (tools.tiger) {
-    const r = spawnSync(tools.tiger.passwd, ['-f'], { input: `${full}\n${view}\n`, timeout: 10_000 });
-    if (r.status === 0 && r.stdout?.length >= 16) {
-      fs.writeFileSync(pf, r.stdout, { mode: 0o600 });
-      const v = spawn(tools.tiger.server, ['-display', display, '-rfbport', String(VNC_PORT), '-localhost', '-SecurityTypes', 'VncAuth', '-PasswordFile', pf, '-AlwaysShared', '-FrameRate', '60', '-PollingCycle', '20'], { stdio: 'ignore' });
-      procs.push(v);
-      if (await vncUp()) server = 'tigervnc'; else { try { v.kill('SIGTERM'); } catch { /* gone */ } procs.pop(); }
+  // v109: the screen server can move to another X screen (a phone desktop re-fitted live): same port, same passwords,
+  // so the Mini App's reconnect lands on the new screen. The password file is rewritten each start (x11vnc deletes it).
+  let vncProc = null;
+  const startVnc = async (disp) => {
+    if (tools.tiger) {
+      const r = spawnSync(tools.tiger.passwd, ['-f'], { input: `${full}\n${view}\n`, timeout: 10_000 });
+      if (r.status === 0 && r.stdout?.length >= 16) {
+        fs.writeFileSync(pf, r.stdout, { mode: 0o600 });
+        const v = spawn(tools.tiger.server, ['-display', disp, '-rfbport', String(VNC_PORT), '-localhost', '-SecurityTypes', 'VncAuth', '-PasswordFile', pf, '-AlwaysShared', '-FrameRate', '60', '-PollingCycle', '20'], { stdio: 'ignore' });
+        if (await vncUp()) { vncProc = v; return 'tigervnc'; }
+        try { v.kill('SIGTERM'); } catch { /* gone */ }
+      }
     }
-  }
-  if (!server) {
     if (!tools.x11vnc) throw new Error('the screen server did not start (TigerVNC failed and x11vnc is missing)');
     fs.writeFileSync(pf, `${full}\n__BEGIN_VIEWONLY__\n${view}\n`, { mode: 0o600 });
-    const vnc = spawn('x11vnc', ['-display', display, '-rfbport', String(VNC_PORT), '-localhost', '-forever', '-shared', '-passwdfile', `rm:${pf}`, '-quiet', '-xkb', '-ncache', '0', '-cursor', 'most', '-wait', '5', '-defer', '5', '-nonap'], { stdio: 'ignore' });
-    procs.push(vnc); await vncUp(); server = 'x11vnc';
-  }
+    const vnc = spawn('x11vnc', ['-display', disp, '-rfbport', String(VNC_PORT), '-localhost', '-forever', '-shared', '-passwdfile', `rm:${pf}`, '-quiet', '-xkb', '-ncache', '0', '-cursor', 'most', '-wait', '5', '-defer', '5', '-nonap'], { stdio: 'ignore' });
+    vncProc = vnc; await vncUp(); return 'x11vnc';
+  };
+  const vncDown = async () => { const v = vncProc; vncProc = null; if (!v) return; try { v.kill('SIGTERM'); } catch { /* gone */ } for (let i = 0; i < 20 && v.exitCode === null && v.signalCode === null; i++) await sleep(100); };
+  const server = await startVnc(display);
   timing.vnc_ms = Date.now() - t0; timing.server = server;
   const state = { conns: 0, closed: false, everConnected: false, lastConn: 0 };
   const br = await bridge(path, state);
   // v103: the quick tunnel is asked for up to twice: QUIC first, then HTTP/2 (UDP to Cloudflare's edge can be refused on a
   // runner). The reason cloudflared gave (URLs stripped, nothing secret) goes into the error so a failure is explained.
-  const stop = () => { state.closed = true; br.close(); for (const p of procs) { try { p.kill('SIGTERM'); } catch { /* gone */ } } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
+  const stop = () => { state.closed = true; br.close(); for (const p of [...procs, vncProc]) { try { p?.kill('SIGTERM'); } catch { /* gone */ } } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
   let host = null; const why = [];
   for (const proto of ['quic', 'http2']) {
     const cf = spawn(tools.cloudflared, ['tunnel', '--no-autoupdate', '--protocol', proto, '--url', `http://127.0.0.1:${BRIDGE_PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -118,5 +122,6 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   // the quick tunnel needs a few seconds before its DNS name answers
   let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
   timing.ready_ms = Date.now() - t0;
-  return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing };
+  const rebind = async (disp) => { await vncDown(); timing.server = await startVnc(disp); return timing.server; }; // v109
+  return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing, rebind };
 }

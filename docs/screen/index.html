@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org; connect-src https://*.supabase.co wss://*.trycloudflare.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'">
 <title>Alienus desktop</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="app.css?v=95">
+<link rel="stylesheet" href="app.css?v=109">
 </head>
 <body>
 <!-- v95 screen first: the remote screen owns the whole viewport; controls live in Telegram's header and one small orb -->
@@ -25,6 +25,7 @@
   <button data-act="ptr" title="Cursor / Touch" aria-label="Cursor or touch">👆</button>
   <button data-act="fit" title="Fit / Fill" aria-label="Fit or fill">⤢</button>
   <button data-act="nav" title="Address bar and tabs" aria-label="Address bar and tabs">🌐</button>
+  <button data-act="files" title="Files: downloads and uploads" aria-label="Files">📎</button>
   <button data-act="sess" title="Sessions" aria-label="Sessions">⧉</button>
   <button data-act="new" title="New browser" aria-label="New browser">＋</button>
   <button data-act="watch" title="Watch only" aria-label="Watch only">👁</button>
@@ -40,7 +41,18 @@
     <button type="submit" class="go" aria-label="Go">Go</button>
   </form>
   <div id="tabs"></div>
+  <div class="row2"><button id="sizeBtn" type="button">📱 Fit to phone</button><button id="filesBtn" type="button">📎 Files</button></div>
 </div>
+
+<div id="filesSheet" class="sheet glass" hidden>
+  <div class="row"><b>Files</b><span class="sp"></span><button id="uploadBtn" type="button" class="primary">📎 Upload from phone</button></div>
+  <p id="filesHint" class="hint">Downloads on the desktop show up here. Uploads go into the page's file picker.</p>
+  <div id="filesList"></div>
+</div>
+<input id="filePick" type="file" multiple hidden>
+<div id="chooserBar" class="bar glass" hidden><span id="chooserText">📎 The page wants a file</span><button id="chooserPick" type="button" class="primary">Choose</button><button id="chooserNo" type="button" aria-label="Not now">✕</button></div>
+<div id="signupBar" class="bar glass" hidden><span id="signupText">🛡 Sign-up page</span><button id="signupWarp" type="button" class="primary">Use WARP</button><button id="signupNo" type="button" aria-label="Not now">✕</button></div>
+<div id="dlBar" class="bar glass" hidden><span id="dlText"></span><button id="dlSave" type="button" class="primary">Save</button><button id="dlOpen" type="button">Open</button><button id="dlNo" type="button" aria-label="Dismiss">✕</button></div>
 
 <div id="sessSheet" class="sheet glass" hidden>
   <div class="row"><b>Sessions</b><span id="sessCount"></span><span class="sp"></span><button id="sessNew" type="button">＋ New</button><button id="sessCloseAll" type="button" class="warn">Close all</button></div>
@@ -58,6 +70,10 @@
     <button type="button" data-profile="personal" class="on">My profile</button><button type="button" data-profile="fresh">Fresh (incognito)</button><button type="button" data-profile="site">One site</button></div>
     <input id="profSite" type="text" placeholder="site, e.g. itch.io" autocapitalize="off" autocorrect="off" spellcheck="false" hidden>
     <p class="hint" id="profHint">Signs in once, stays signed in for my tasks on those sites. Banks and payment sites: I ask you before reusing them.</p></section>
+  <section><h2>Screen</h2><div id="sizes" class="chips">
+    <button type="button" data-size="auto" class="on">Auto</button><button type="button" data-size="phone">📱 Phone</button><button type="button" data-size="desktop">🖥 Desktop</button></div>
+    <label class="remember"><input id="mobileChk" type="checkbox" checked> Phone version of sites (on a phone-size screen)</label>
+    <p class="hint" id="sizeHint">Auto fits the desktop to this phone's screen; on a laptop it's a full 1440×900 desktop. You can switch any time from 🌐.</p></section>
   <section><h2>Start page</h2><input id="startUrl" type="text" inputmode="url" placeholder="Blank home page, or an address" autocapitalize="off" autocorrect="off" spellcheck="false"></section>
   <label class="remember"><input id="remember" type="checkbox"> Remember as my default</label>
   <button id="launchBtn" type="button" class="primary wide">Launch</button>
@@ -68,6 +84,6 @@
 <div id="boot" hidden><div id="bootTitle">Starting your desktop…</div><ol id="bootList"></ol><div id="bootStall" hidden></div><div id="bootErr" hidden></div></div>
 <div id="kbSink" tabindex="-1" aria-hidden="true"></div>
 <input id="kb" readonly tabindex="-1" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="text" enterkeyhint="send" aria-label="keyboard">
-<script type="module" src="app.js?v=107"></script>
+<script type="module" src="app.js?v=109"></script>
 </body>
 </html>

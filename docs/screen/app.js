@@ -6,10 +6,11 @@
 import RFB from './novnc/core/rfb.js';
 import keysyms from './novnc/core/input/keysymdef.js';
 import KeyTable from './novnc/core/input/keysym.js';
-import { Gestures, baseSize, clampPan } from './touch.js?v=107';
-import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=107';
-import { bootRows, stallLine, fmtDur } from './stages.js?v=107';
-const VER = '107'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
+import { Gestures, baseSize, clampPan } from './touch.js?v=109';
+import { snapOrb, orbDodge, menuPlacement } from './orb.js?v=109';
+import { bootRows, stallLine, fmtDur } from './stages.js?v=109';
+import { isPhoneClient, myScreenOf, needsRefit, fmtBytes, newReady, sizeLabel } from './phonefit.js?v=109';
+const VER = '109'; // v103.3: sent with the first event of each screen, so a stale cached app shows in the audit
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -55,7 +56,7 @@ function connect() {
   connectedWith = sess.full ? 'full' : 'view';
   const me = rfb = new RFB($('screen'), sess.wss, { credentials: { password: sess.full || sess.view }, shared: true });
   rfb.scaleViewport = true; rfb.resizeSession = false; rfb.viewOnly = mode === 'watch'; rfb.focusOnClick = false; try { rfb._canvas.tabIndex = -1; rfb._canvas.setAttribute('inputmode', 'none'); } catch { /* older noVNC */ } rfb.showDotCursor = pointer !== 'cursor'; rfb.qualityLevel = 6; rfb.compressionLevel = 6;
-  rfb.addEventListener('connect', () => { switching = false; reconnects = 0; show(''); bootLive(); chipShow(3000); layout(); waitFb(); });
+  rfb.addEventListener('connect', () => { switching = false; reconnects = 0; show(''); bootLive(); chipShow(3000); if (Date.now() < fitUntil) { view.z = 1; view.x = view.y = 0; } layout(); waitFb(); });
   rfb.addEventListener('disconnect', async (e) => {
     if (me !== rfb) return; // v103.3: a replaced socket's late close (switching desktops, a hand-over) must not count against the new start: it used to fail it at once
     if (boot.on) { // v102 root-cause fix: a fresh quick tunnel often refuses the first handshakes for a few seconds. Retry (this used to stop for good: the launcher path left switching=true, so the first refusal was never retried)
@@ -68,9 +69,11 @@ function connect() {
     if (await followMove()) return; // v99: the desktop moved to a fresh machine
     // v103: noVNC calls a dropped socket "clean" too (a tunnel or network reset mid-session), so the server decides:
     // while it still says the screen is open, reconnect; only a screen the machine really closed says "closed"
-    const drop = !e.detail?.clean || lastOpen;
-    if (drop) clog('ws_drop', `${e.detail?.clean ? 'clean' : 'unclean'} close while open, reconnect ${reconnects + 1}`);
-    show(drop ? 'Lost the connection. Reconnecting…' : 'The screen closed.');
+    const refit = Date.now() < fitUntil; // v109: a re-fit restarts the screen server on the new size: reconnect quietly
+    const drop = !e.detail?.clean || lastOpen || refit;
+    if (drop) clog('ws_drop', `${e.detail?.clean ? 'clean' : 'unclean'} close while open${refit ? ' (re-fit)' : ''}, reconnect ${reconnects + 1}`);
+    show(refit ? 'Re-fitting the screen… your tabs come back in a few seconds' : drop ? 'Lost the connection. Reconnecting…' : 'The screen closed.');
+    if (refit) { setTimeout(() => { if (!closing && sess) connect(); }, 1200); return; }
     if (drop && reconnects++ < 20) setTimeout(() => { if (!closing && sess) connect(); }, Math.min(15000, 2500 * reconnects));
   });
   rfb.addEventListener('securityfailure', (e) => { clog('securityfailure', String(e.detail?.reason ?? e.detail?.status ?? '')); if (boot.on) bootFail('The screen refused the key (security failure).', 'securityfailure'); else show('This screen link is no longer valid.'); });
@@ -172,7 +175,7 @@ const kbOpen = () => document.activeElement === kb;
 // v99 (David's iPhone, 2027-01-01: the launcher's Start page field lost the keyboard after "q/"): every keyboard guard
 // below is scoped to the hidden remote-keyboard input, and only while the remote screen is what he is looking at.
 // Real inputs (launcher, address bar, site field, the vault and code forms) are never blurred, re-hidden or intercepted.
-const screenActive = () => !!(sess && rfb) && $('launcher').hidden && $('navSheet').hidden && $('sessSheet').hidden;
+const screenActive = () => !!(sess && rfb) && $('launcher').hidden && $('navSheet').hidden && $('sessSheet').hidden && $('filesSheet').hidden;
 const realInput = (el) => !!el && el !== kb && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? '') || el.isContentEditable) && !el.closest?.('#screen');
 function vvShrink() { // how much shorter the visible area is than the tallest we've seen at this width
   const vv = window.visualViewport; if (!vv) return 0;
@@ -371,6 +374,7 @@ menu.addEventListener('click', (e) => {
   else if (a === 'fit') toggleFit();
   else if (a === 'nav') openNav();
   else if (a === 'sess') openSessions();
+  else if (a === 'files') openFiles();
   else if (a === 'new') openLauncher();
   else if (a === 'watch') setMode(mode === 'watch' ? 'control' : 'watch');
   else if (a === 'done') done();
@@ -378,9 +382,9 @@ menu.addEventListener('click', (e) => {
 
 // ---------- address bar + tabs (the worker runs each command within ~1.5 s) ----------
 let navPoll = null;
-function closeSheets() { for (const id of ['navSheet', 'sessSheet']) $(id).hidden = true; clearInterval(navPoll); navPoll = null; }
+function closeSheets() { for (const id of ['navSheet', 'sessSheet', 'filesSheet']) $(id).hidden = true; clearInterval(navPoll); navPoll = null; }
 async function openNav() {
-  closeSheets(); $('navSheet').hidden = false; haptic('medium');
+  closeSheets(); $('navSheet').hidden = false; haptic('medium'); sizeBtnLabel();
   await refreshTabs(); navPoll = setInterval(refreshTabs, 2000);
 }
 async function refreshTabs() {
@@ -440,14 +444,17 @@ async function switchTo(id) {
 }
 
 // ---------- launcher: browser x server x profile x start page ----------
-const pick = { engine: 'chrome', exit: 'actions-direct', profile: 'personal' };
+const pick = { engine: 'chrome', exit: 'actions-direct', profile: 'personal', size: 'auto' };
+const device = () => ({ phone: isPhoneClient(tg?.platform, window), screen: myScreenOf(window, vvBase) }); // v109: this phone's screen for Auto size
 const ago = (t) => { if (!t) return 'never checked'; const m = Math.round((Date.now() - Date.parse(t)) / 60000); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
 const exitName = (id) => ({ 'actions-direct': 'Actions direct', 'actions-warp': 'WARP', 'actions-tor': 'Tor' }[id] ?? id);
 async function openLauncher() {
   closeSheets(); if (menuOpen) closeMenu();
   $('launcher').hidden = false; $('orb').hidden = true; headerButtons();
   let j; try { j = await post('desk-home', {}); } catch (e) { show(`Can't open the launcher: ${e.message}`); return; }
-  Object.assign(pick, { engine: j.default.engine, exit: j.default.exit, profile: j.default.profile?.startsWith('site:') ? 'site' : j.default.profile });
+  Object.assign(pick, { engine: j.default.engine, exit: j.default.exit, profile: j.default.profile?.startsWith('site:') ? 'site' : j.default.profile, size: ['auto', 'phone', 'desktop'].includes(j.default.size) ? j.default.size : 'auto' });
+  for (const b of $('sizes').children) b.classList.toggle('on', b.dataset.size === pick.size);
+  $('mobileChk').checked = j.default.mobile !== false;
   if (j.default.profile?.startsWith('site:')) { $('profSite').value = j.default.profile.slice(5); }
   if (!$('startUrl').value) $('startUrl').value = params.get('start') || j.default.start || '';
   $('defLine').textContent = `Default: ${j.engines.find((e) => e.id === j.default.engine)?.label ?? j.default.engine} · ${exitName(j.default.exit)} · ${j.default.profile === 'fresh' ? 'fresh' : j.default.profile?.startsWith('site:') ? j.default.profile.slice(5) : 'my'} profile`;
@@ -469,12 +476,13 @@ async function openLauncher() {
   for (const s of j.sessions) run.appendChild(sessTile(s, (x) => { $('launcher').hidden = true; switchTo(x.id); }, async (x) => { await post('desk-close', { task: x.id }).catch(() => {}); openLauncher(); }));
 }
 for (const b of $('profiles').children) b.addEventListener('click', () => { pick.profile = b.dataset.profile; for (const x of $('profiles').children) x.classList.toggle('on', x === b); $('profSite').hidden = pick.profile !== 'site'; $('profHint').textContent = pick.profile === 'fresh' ? 'Incognito: nothing loaded, nothing kept when it closes.' : pick.profile === 'site' ? 'Only that site\'s saved sign-in; what you do is kept for that site.' : 'Signs in once, stays signed in for my tasks on those sites. Banks and payment sites: I ask you before reusing them.'; haptic(); });
+for (const b of $('sizes').children) b.addEventListener('click', () => { pick.size = b.dataset.size; for (const x of $('sizes').children) x.classList.toggle('on', x === b); $('sizeHint').textContent = pick.size === 'phone' ? 'The desktop is exactly this phone\'s screen, sharp, no zooming. Switch to Desktop any time from 🌐.' : pick.size === 'desktop' ? 'A full 1440×900 desktop; pinch to zoom. Switch to Phone any time from 🌐.' : 'Auto fits the desktop to this phone\'s screen; on a laptop it\'s a full 1440×900 desktop.'; haptic(); });
 $('runCloseAll').addEventListener('click', async () => { if (!(await confirmNative('Close every running browser?'))) return; await post('desk-close', { all: true }).catch(() => {}); openLauncher(); });
 async function launch(quick) {
   const btn = quick ? $('quickBtn') : $('launchBtn'); btn.disabled = true; haptic('medium');
   const profile = pick.profile === 'site' ? `site:${$('profSite').value.trim().toLowerCase()}` : pick.profile;
   try {
-    const j = await post('desk-launch', quick ? { quick: true, start: $('startUrl').value.trim() || params.get('start') || '' } : { engine: pick.engine, exit: pick.exit, profile, start: $('startUrl').value.trim(), remember: $('remember').checked });
+    const j = await post('desk-launch', quick ? { quick: true, start: $('startUrl').value.trim() || params.get('start') || '', device: device() } : { engine: pick.engine, exit: pick.exit, profile, start: $('startUrl').value.trim(), remember: $('remember').checked, size: pick.size, screen: myScreenOf(window, vvBase), mobile: $('mobileChk').checked, device: device() });
     $('launcher').hidden = true; haptic('success'); toast(`Starting ${j.label}`, 3000);
     await switchTo(j.task);
   } catch (e) { haptic('error'); toast(e.message, 4000); } finally { btn.disabled = false; }
@@ -482,7 +490,7 @@ async function launch(quick) {
 $('launchBtn').addEventListener('click', () => launch(false));
 $('resumeBtn').addEventListener('click', async () => {
   const btn = $('resumeBtn'); btn.disabled = true; haptic('medium');
-  try { const j = await post('desk-launch', { resume: true }); $('launcher').hidden = true; toast(`Resuming ${j.label}`, 3000); await switchTo(j.task); }
+  try { const j = await post('desk-launch', { resume: true, device: device() }); $('launcher').hidden = true; toast(`Resuming ${j.label}`, 3000); await switchTo(j.task); }
   catch (e) { haptic('error'); toast(e.message, 4000); } finally { btn.disabled = false; }
 });
 $('quickBtn').addEventListener('click', () => launch(true));
@@ -496,7 +504,7 @@ function headerButtons() {
 }
 function onBack() {
   if (!$('launcher').hidden) { if (sess && rfb) { $('launcher').hidden = true; $('orb').hidden = false; } else try { tg?.close(); } catch { /* */ } return; }
-  if (!$('navSheet').hidden || !$('sessSheet').hidden) { closeSheets(); return; }
+  if (!$('navSheet').hidden || !$('sessSheet').hidden || !$('filesSheet').hidden) { closeSheets(); return; }
   if (menuOpen) { closeMenu(); return; }
   done();
 }
@@ -591,8 +599,128 @@ async function openScreen(task) {
   if (r?.engine_error) toast(r.engine_error, 6000);
   else if (a && r?.exit && a.exit !== r.exit) toast(`${exitName(a.exit)} didn't come up, so this runs on ${exitName(r.exit)}${r.ip ? ` (${r.ip})` : ''}.`, 6000);
   try { connect(); } catch (e) { bootFail(`The viewer couldn't start on this phone: ${e.message}`, `connect ${e.message}`); }
+  sizeNow = { size: sess.size || 'desktop', screen: sess.screen || null }; seenFiles.clear(); filesPrimed = false; chooserDismissed = null; notesSeen.clear();
+  if (sess.files) filesLoop();
+  autoFit();
   const authAt = boot.authAt; setTimeout(() => { if (boot.on && !boot.live && boot.authAt === authAt) bootFail(`Got the screen keys, but this phone did not reach the screen within 2 min (${boot.tries ?? 0} tries).`, 'ws timeout'); }, 125000);
 }
+// ---------- v109 phone-fit screen ----------
+let sizeNow = { size: 'desktop', screen: null }, fitUntil = 0, lastOrient = null;
+function sizeBtnLabel() { const b = $('sizeBtn'); if (b) { b.textContent = sizeNow.size === 'phone' ? '🖥 Desktop size' : '📱 Fit to phone'; b.disabled = mode === 'watch' || !sess?.desktop; } }
+async function setSize(size, quiet = false) {
+  if (!sess || mode === 'watch') return;
+  try {
+    const j = await post('screen-size', { task: sess.task, size, screen: myScreenOf(window, vvBase) });
+    fitUntil = Date.now() + 45000; sizeNow = { size: j.size, screen: j.screen }; sizeBtnLabel(); haptic('medium');
+    if (!quiet) toast(size === 'phone' ? 'Fitting the desktop to your phone… tabs reopen in a few seconds' : 'Back to a full desktop… tabs reopen in a few seconds', 4000);
+    clog('size', `${size}${j.screen ? ` ${j.screen.w}x${j.screen.h}@${j.screen.dpr}x` : ''}${quiet ? ' auto' : ''}`);
+  } catch (e) { toast(`Couldn't re-fit: ${e.message}`, 4000); }
+}
+$('sizeBtn').addEventListener('click', () => { closeSheets(); setSize(sizeNow.size === 'phone' ? 'desktop' : 'phone'); });
+$('filesBtn').addEventListener('click', () => openFiles());
+/** A desktop started from the chat (no screen size known) or on another phone: fit it once to this phone, before he uses it. */
+function autoFit() {
+  if (!sess?.desktop || mode === 'watch') return;
+  const key = `alienus.fit.${sess.task}`; try { if (sessionStorage.getItem(key)) return; } catch { /* private */ }
+  const want = needsRefit({ size: sess.size, screen: sess.screen, auto: !!sess.size_auto }, isPhoneClient(tg?.platform, window), myScreenOf(window, vvBase));
+  if (!want) return;
+  try { sessionStorage.setItem(key, '1'); } catch { /* private */ }
+  setTimeout(() => { if (sess && Date.now() - lastInput > 1500) setSize('phone', true); }, 1500);
+}
+// rotating the phone with a phone-size desktop: say once how to re-fit (a re-fit reopens the tabs, so never by itself)
+window.addEventListener('resize', () => {
+  if (!sess || sizeNow.size !== 'phone' || !sizeNow.screen) return;
+  const o = innerWidth > innerHeight ? 'land' : 'port', was = sizeNow.screen.w > sizeNow.screen.h ? 'land' : 'port';
+  if (o !== was && o !== lastOrient) { lastOrient = o; toast('Rotated: 🌐 → 📱 Fit to phone re-fits the screen this way', 4500); }
+  if (o === was) lastOrient = null;
+});
+
+// ---------- v109 files: downloads to the phone, uploads from the phone ----------
+let filesT = null, filesPrimed = false, chooserDismissed = null, dlShown = null, lastFiles = [];
+const seenFiles = new Set(), notesSeen = new Set();
+async function filesLoop() {
+  clearTimeout(filesT);
+  if (!sess || closing) return;
+  if (!document.hidden && rfb) { try { renderFiles(await post('screen-files', { task: sess.task })); } catch { /* next round */ } }
+  filesT = setTimeout(filesLoop, document.hidden ? 15000 : 4000);
+}
+function renderFiles(j) {
+  lastFiles = j.files ?? [];
+  if (j.size && !(Date.now() < fitUntil && j.size_pending)) { sizeNow = { size: j.size, screen: j.screen ?? null }; sizeBtnLabel(); }
+  const fresh = newReady(lastFiles, seenFiles, filesPrimed); filesPrimed = true;
+  for (const f of lastFiles) seenFiles.add(`${f.id}:${f.state}`);
+  if (fresh.length) { const f = fresh[0]; dlShown = f.id; $('dlText').textContent = `⬇️ ${f.name} · ${fmtBytes(f.size)}`; $('dlBar').hidden = false; haptic('success'); clearTimeout(renderFiles.t); renderFiles.t = setTimeout(() => { $('dlBar').hidden = true; }, 15000); }
+  const c = j.chooser;
+  $('chooserBar').hidden = !(c && c.at !== chooserDismissed && mode !== 'watch');
+  if (c && !$('chooserBar').hidden) $('chooserText').textContent = `📎 ${c.site || 'The page'} wants ${c.multiple ? 'files' : 'a file'}${c.accept ? ` (${c.accept.slice(0, 30)})` : ''}`;
+  const su = j.signup; // v109: a sign-up / code page on the machine's own IP: one tap moves the desktop to WARP
+  const showSu = !!(su && j.exit === 'actions-direct' && mode !== 'watch' && !signupNo.has(su.site));
+  $('signupBar').hidden = !showSu;
+  if (showSu) $('signupText').textContent = `🛡 ${su.kind === 'code' ? 'Code' : 'Sign-up'} on ${su.site || 'this site'}: checks pass more often on WARP (tabs reload)`;
+  for (const n of j.upload_notes ?? []) { const k = `${n.id}|${n.state}|${n.at}`; if (notesSeen.has(k)) continue; notesSeen.add(k); toast(n.note, 4500); if (n.state === 'set') haptic('success'); }
+  if (!$('filesSheet').hidden) drawFiles();
+}
+function drawFiles() {
+  const box = $('filesList'); box.innerHTML = '';
+  const list = lastFiles.filter((f) => f.dir === 'down' || f.state !== 'uploaded');
+  if (!list.length) { box.innerHTML = '<div class="file"><span class="n">No files yet</span></div>'; return; }
+  for (const f of list) {
+    const d = document.createElement('div'); d.className = 'file';
+    const st = f.dir === 'up' ? (f.state === 'uploading' ? 'uploading…' : f.state === 'failed' ? 'failed' : 'sent to the desktop') : f.state === 'ready' ? fmtBytes(f.size) : f.state === 'failed' ? 'failed' : 'arriving…';
+    d.innerHTML = `<span class="n">${f.dir === 'up' ? '⬆️' : '⬇️'} ${esc(f.name)}</span><span class="s">${esc(st)}</span>`;
+    if (f.dir === 'down' && f.state === 'ready') for (const [how, label] of [['save', 'Save'], ['open', 'Open'], ['chat', 'To chat']]) { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.addEventListener('click', () => fileAction(f.id, how)); d.appendChild(b); }
+    box.appendChild(d);
+  }
+}
+async function openFiles() {
+  closeSheets(); if (menuOpen) closeMenu(); $('filesSheet').hidden = false; haptic('medium');
+  $('uploadBtn').disabled = mode === 'watch';
+  drawFiles();
+  try { renderFiles(await post('screen-files', { task: sess.task })); } catch (e) { toast(e.message); }
+}
+async function fileAction(id, how) {
+  if (!sess) return;
+  try {
+    const j = await post('screen-file', { task: sess.task, id, how });
+    if (how === 'chat') { toast(j.ok ? 'Sent to your chat with Alienus' : (j.note || 'Not sent'), 3500); return; }
+    haptic();
+    if (how === 'save' && tg?.downloadFile && tg.isVersionAtLeast?.('8.0')) { try { return tg.downloadFile({ url: j.url, file_name: j.name }, (ok) => { if (ok === false) toast('Save cancelled'); }); } catch { /* fall through */ } }
+    try { tg?.openLink ? tg.openLink(j.url, { try_instant_view: false }) : window.open(j.url, '_blank'); } catch { window.open(j.url, '_blank'); }
+  } catch (e) { toast(e.message, 4000); }
+}
+const signupNo = new Set();
+$('signupWarp').addEventListener('click', async () => { $('signupBar').hidden = true; try { await post('screen-exit', { task: sess.task, exit: 'actions-warp', why: 'signup' }); fitUntil = Date.now() + 45000; toast('Moving to WARP… your tabs reopen in a few seconds', 4000); clog('exit', 'warp (signup)'); } catch (e) { toast(e.message, 4000); } });
+$('signupNo').addEventListener('click', async () => { $('signupBar').hidden = true; const j = await post('screen-files', { task: sess.task }).catch(() => null); if (j?.signup?.site) signupNo.add(j.signup.site); toast('Tip: many sites refuse throwaway inboxes; a Gmail address gets codes through.', 5000); });
+$('dlSave').addEventListener('click', () => { $('dlBar').hidden = true; if (dlShown) fileAction(dlShown, 'save'); });
+$('dlOpen').addEventListener('click', () => { $('dlBar').hidden = true; if (dlShown) fileAction(dlShown, 'open'); });
+$('dlNo').addEventListener('click', () => { $('dlBar').hidden = true; });
+$('uploadBtn').addEventListener('click', () => { if (mode !== 'watch') $('filePick').click(); });
+$('chooserPick').addEventListener('click', () => { $('chooserBar').hidden = true; $('filePick').click(); }); // the tap itself opens the phone's picker (iOS needs a gesture)
+$('chooserNo').addEventListener('click', async () => { $('chooserBar').hidden = true; const c = await post('screen-files', { task: sess.task }).catch(() => null); chooserDismissed = c?.chooser?.at ?? null; post('screen-chooser', { task: sess.task }).catch(() => {}); });
+function putFile(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('content-type', file.type || 'application/octet-stream'); x.setRequestHeader('x-upsert', 'false');
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`storage ${x.status}`))); x.onerror = () => reject(new Error('network error')); x.send(file);
+  });
+}
+$('filePick').addEventListener('change', async () => {
+  const files = [...$('filePick').files].slice(0, 10); $('filePick').value = '';
+  if (!files.length || !sess) return;
+  const ids = [];
+  for (const f of files) {
+    try {
+      const j = await post('screen-upload', { task: sess.task, name: f.name, size: f.size, mime: f.type || '' });
+      await putFile(j.url, f, (p) => toast(`Uploading ${f.name}… ${Math.round(p * 100)}%`, 2500));
+      ids.push(j.id);
+    } catch (e) { toast(`${f.name}: ${e.message}`, 4500); haptic('error'); }
+  }
+  if (!ids.length) return;
+  try { await post('screen-upload-done', { task: sess.task, ids }); toast(`Sending ${ids.length === 1 ? files[0].name : `${ids.length} files`} to the desktop…`, 3000); clog('upload', `${ids.length} file(s)`); }
+  catch (e) { toast(e.message, 4500); }
+  setTimeout(() => { if (sess) post('screen-files', { task: sess.task }).then(renderFiles).catch(() => {}); }, 2500);
+});
+
 async function start() {
   if (tg) {
     tg.ready(); tg.expand();

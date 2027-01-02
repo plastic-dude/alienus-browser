@@ -68,3 +68,6 @@ export function uploadTarget({ chooserAt, now = Date.now(), fileInputs = 0 }) {
   if (fileInputs === 1) return 'input';
   return 'stage';
 }
+
+/** v109: a real IANA zone name, or null. */
+export const validTz = (z) => { try { return typeof z === 'string' && /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(z) && !!new Intl.DateTimeFormat('en', { timeZone: z }) ? z : null; } catch { return null; } };

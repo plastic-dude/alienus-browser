@@ -10,7 +10,7 @@ import { chromium } from 'patchright';
 import { CAP, challengeKey, classify, exhausted, markWalled, newLedger, nextStrategy, record, spent } from './policy.mjs';
 import { startTakeover } from './takeover.mjs';
 import { ensureExit, healthReport, ipOf, proxyFor, tzOf, untried } from './exits.mjs';
-import { androidChrome, androidFirefox, chromeMajor, chromePhoneArgs, cleanScreen, ffwkPhoneOpts, FILE_MAX, mimeOf, pageMetrics, physSize, safeName, uploadTarget } from './phone.mjs';
+import { androidChrome, androidFirefox, chromeMajor, chromePhoneArgs, cleanScreen, ffwkPhoneOpts, FILE_MAX, mimeOf, pageMetrics, physSize, safeName, uploadTarget, validTz } from './phone.mjs';
 
 // v99: when this machine's job started (setup before node — npm, Chrome, apt — counted generously), for GitHub's 6 h limit
 const JOB_T0 = Date.now() - 6 * 60_000;
@@ -113,6 +113,26 @@ async function fitPage(p) {
     await s.send('Emulation.setUserAgentOverride', { userAgent: f.ua.ua, platform: f.ua.platform, userAgentMetadata: f.ua.metadata, acceptLanguage: 'en-US,en;q=0.9' });
     await s.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   }
+}
+/** v109: re-apply the phone metrics on a page (clear + set: Chrome ignores a set with the same values as before). */
+async function refit(p) {
+  const s = PHONE_FIT ? FIT_SESS.get(p) : null; if (!s) return;
+  try { await s.send('Emulation.clearDeviceMetricsOverride'); await s.send('Emulation.setDeviceMetricsOverride', pageMetrics(PHONE_FIT.screen, PHONE_FIT.mobile)); } catch (e) { log('refit', e?.message); }
+}
+/** A JPEG of the page. v109: Playwright's page.screenshot on Chrome captures through its own CDP session with a clip, and
+ * Chrome then re-applies THAT session's (empty) device emulation, so a phone page lost its metrics at the first 30 s
+ * thumbnail (measured 2027-01-02: clientWidth 375 -> 360 with a classic scrollbar, devicePixelRatio 2 -> 1; the ~45 s
+ * scrollbar David's screen showed). A phone-fit page is captured through our own session (which re-applies our metrics);
+ * any other screenshot of it re-applies them afterwards. */
+async function snap(p, { quality = 55, timeout = 15000 } = {}) {
+  const s = PHONE_FIT ? FIT_SESS.get(p) : null;
+  if (s) {
+    const r = await Promise.race([s.send('Page.captureScreenshot', { format: 'jpeg', quality }).catch(() => null), sleep(timeout).then(() => null)]);
+    if (r?.data) return Buffer.from(r.data, 'base64');
+  }
+  const b = await p.screenshot({ type: 'jpeg', quality, timeout }).catch(() => null);
+  if (s) await refit(p);
+  return b;
 }
 /** Our own X screen of w x h device pixels (the screen server follows it). */
 async function useDisplay(w, h) {
@@ -382,7 +402,7 @@ async function observe() {
     } catch { /* cross-origin or detached */ }
   }
   const cap = await captchaNow(main.title, texts[0] ?? '');
-  const shot = (await page.screenshot({ type: 'jpeg', quality: 55, timeout: 15000 }).catch(() => null))?.toString('base64') ?? null;
+  const shot = (await snap(page, { quality: 55, timeout: 15000 }))?.toString('base64') ?? null;
   return { url: page.url(), title: main.title, scroll: main.scroll, items, text: texts.join('\n\n').slice(0, 9000), tabs: tabs.map((t) => t.url().slice(0, 120)), captcha: cap, shot };
 }
 
@@ -448,7 +468,8 @@ async function shotOf(re) {
   const f = re ? await frameOf(re) : null;
   const el = f ? await f.frameElement().catch(() => null) : null;
   const buf = el ? await el.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null) : null;
-  return (buf ?? await page.screenshot({ type: 'jpeg', quality: 60 })).toString('base64');
+  if (buf) await refit(page);
+  return (buf ?? await snap(page, { quality: 60 }) ?? await page.screenshot({ type: 'jpeg', quality: 60 })).toString('base64');
 }
 // One ledger per challenge for the whole task (policy.mjs): 5 min / 12 attempts, no strategy after 2 fails, then the wall.
 let LEDGER = newLedger();
@@ -596,7 +617,7 @@ async function takeover(why, mode = 'control', o = {}) {
   catch (e) { await call('takeover_ready', { error: String(e?.message ?? e).slice(0, 200), why, mode }); return { outcome: 'failed', error: String(e?.message ?? e), minutes: 0 }; } // v103: minutes 0 (was undefined: NaN deadline and a "NaN min" summary)
   const started = Date.now();
   TK = tk;
-  const r = await call('takeover_ready', { ...tk.secrets, size: cfg.desktop ? (cfg.ran_size ?? 'desktop') : undefined, screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : undefined, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, sandbox: cfg.sandbox ?? null, sandbox_error: cfg.sandbox_error ?? null, timing: tk.timing ?? null, boot: bootMarks(), exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null))?.toString('base64') ?? null, attempts: o.attempts ?? null });
+  const r = await call('takeover_ready', { ...tk.secrets, size: cfg.desktop ? (cfg.ran_size ?? 'desktop') : undefined, screen: cfg.ran_size === 'phone' ? cleanScreen(cfg.screen) : undefined, restore_n: cfg.restore?.urls?.length ?? null, restore_err: cfg.restore_err ?? null, engine: cfg.engine, engine_error: cfg.engine_error ?? null, sandbox: cfg.sandbox ?? null, sandbox_error: cfg.sandbox_error ?? null, timing: tk.timing ?? null, boot: bootMarks(), exit: cfg.exit, ip: cfg.ip, why, mode, url: page.url(), captcha: before, site: cfg.desktop ? '_desktop' : siteOfUrl(page.url()), shot: (await snap(page, { quality: 55 }))?.toString('base64') ?? null, attempts: o.attempts ?? null });
   let outcome = 'expired';
   const idleMs = (cfg.idle_minutes ?? 30) * 60_000, jobMs = (cfg.job_minutes ?? 360) * 60_000;
   let migAt = cfg.desktop && cfg.migrate_at_minutes ? cfg.migrate_at_minutes * 60_000 : null, migrating = false;
@@ -607,7 +628,7 @@ async function takeover(why, mode = 'control', o = {}) {
     for (;;) {
       await sleep(tk.state.conns > 0 ? 1500 : 4000); // v95: snappier while David is on it (his address bar / tabs)
       let thumb; // v95 session switcher: a small picture of each desktop every ~30 s
-      if (cfg.desktop && Date.now() - lastThumb > 30_000) { lastThumb = Date.now(); thumb = (await page.screenshot({ type: 'jpeg', quality: 18, timeout: 5000 }).catch(() => null))?.toString('base64'); }
+      if (cfg.desktop && Date.now() - lastThumb > 30_000) { lastThumb = Date.now(); thumb = (await snap(page, { quality: 18, timeout: 5000 }))?.toString('base64'); }
       if (tk.state.conns > 0) lastActive = Date.now();
       if (cfg.desktop) await signupCheck().catch(() => {});
       const notes = UPLOAD_NOTES.splice(0); // v109: the real size, the page's open file request, what happened to phone files
@@ -731,7 +752,7 @@ async function itchApiLogin() {
 const EXIT_TRIED = {}; // challenge key -> exits already tried on it
 async function useExit(id) {
   if (id !== 'actions-direct' && !(await ensureExit(id))) return false;
-  cfg.exit = id; cfg.ip = await ipOf(id); cfg.tz = (await tzOf(id)) || cfg.tz;
+  cfg.exit = id; cfg.ip = await ipOf(id); if (!cfg.tz_fixed) cfg.tz = (await tzOf(id)) || cfg.tz;
   await call('exit_ip', { exit: id, ip: cfg.ip });
   return true;
 }
@@ -787,6 +808,11 @@ async function main() {
   const init = await call('init', {});
   if (init.stop || init.error) return;
   cfg = { ...init, tz: await geo(), exit: 'actions-direct', ip: null };
+  // v109: David's desktop shows HIS clock (Africa/Lagos for David, from the server), not the runner's US zone: the browser's
+  // timezone and TZ for everything the desktop starts (browser, screen server, service workers). Automation runs keep the
+  // zone that matches their IP.
+  const userTz = cfg.desktop ? validTz(cfg.user_tz) : null;
+  if (userTz) { cfg.tz = userTz; cfg.tz_fixed = true; process.env.TZ = userTz; }
   // v93 daily exit health: report every browser exit's IP, browse nothing
   if (cfg.health_only) { const exits = await healthReport(cfg.exits); await call('exit_health', { exits }); await call('done', { success: true, summary: `exit health: ${exits.map((x) => `${x.id} ${x.ip ?? x.error}`).join(', ')}`, data: { exits } }); return; }
   // v93 exit pool: start on the exit Alienus ranked best for this site (falls back to the runner's own IP)

@@ -1,6 +1,6 @@
 // v109: phone-fit desktop sizes, phone user agents, file helpers.
 import test from 'node:test'; import assert from 'node:assert/strict';
-import { androidChrome, androidFirefox, chromeMajor, chromePhoneArgs, cleanScreen, ffwkPhoneOpts, mimeOf, pageMetrics, physSize, safeName, uploadTarget } from '../phone.mjs';
+import { androidChrome, androidFirefox, chromeMajor, chromePhoneArgs, cleanScreen, ffwkPhoneOpts, mimeOf, pageMetrics, physSize, safeName, uploadTarget, validTz } from '../phone.mjs';
 test('phone screen is clamped and the X screen is 2x', () => {
   assert.deepEqual(cleanScreen({ w: 375.4, h: 701, dpr: 3 }), { w: 375, h: 701, dpr: 2 });
   assert.equal(cleanScreen({ w: 10, h: 700 }), null);
@@ -35,4 +35,10 @@ test('file helpers', () => {
   assert.equal(uploadTarget({ chooserAt: Date.now() - 1000 }), 'chooser');
   assert.equal(uploadTarget({ chooserAt: Date.now() - 11 * 60_000, fileInputs: 1 }), 'input');
   assert.equal(uploadTarget({ fileInputs: 2 }), 'stage');
+});
+test('desktop timezone: only real IANA zones pass', () => {
+  assert.equal(validTz('Africa/Lagos'), 'Africa/Lagos');
+  assert.equal(validTz('America/Argentina/Buenos_Aires'), 'America/Argentina/Buenos_Aires');
+  assert.equal(validTz('UTC'), 'UTC');
+  for (const bad of ['Mars/Olympus', '', null, undefined, 'Africa/Lagos; rm -rf /', '../etc', 42]) assert.equal(validTz(bad), null);
 });

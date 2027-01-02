@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>metrics</title>
+<body style="margin:0;font:22px/1.35 sans-serif;background:#fff">
+<div id=o style="position:fixed;top:0;left:0;right:0;background:#ffd;padding:8px;font-weight:600;z-index:2"></div>
+<div style="height:6000px;padding-top:150px;background:repeating-linear-gradient(#eef 0 60px,#fee 60px 120px)">tall page (QA: phone metrics over time)</div>
+<script>
+// v109 QA page: shows its own layout numbers every second (client width vs inner width = a classic scrollbar), the
+// device pixel ratio, pointer type and the clock/zone the browser reports.
+const o = document.getElementById('o'), t0 = Date.now();
+const f = () => { const d = document.documentElement; o.textContent = `cw ${d.clientWidth} iw ${innerWidth} dpr ${devicePixelRatio} ${matchMedia('(pointer:coarse)').matches ? 'touch' : 'mouse'} | ${Intl.DateTimeFormat().resolvedOptions().timeZone} ${new Date().toTimeString().slice(0, 14)} | t+${Math.round((Date.now() - t0) / 1000)}s`; document.title = `cw${d.clientWidth} iw${innerWidth} dpr${devicePixelRatio} tz${Intl.DateTimeFormat().resolvedOptions().timeZone}`; };
+f(); setInterval(f, 1000);
+</script>

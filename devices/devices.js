@@ -29,6 +29,10 @@ for (const b of document.querySelectorAll('#plats button')) b.addEventListener('
     $('listView').hidden = true; $('setupView').hidden = false; window.scrollTo(0, 0);
     $('setupTitle').textContent = `Set up ${j.name}`;
     $('key').textContent = j.auth || `Bearer ${j.key}`; $('inbox').textContent = j.inbox;
+    const keyed = /[?&]key=/.test(j.inbox || ''); $('inboxHint').hidden = !keyed; $('hdrBox').open = !keyed;
+    $('backupBox').hidden = !j.inbox_backup; if (j.inbox_backup) $('inboxBackup').textContent = j.inbox_backup;
+    $('checkLine').hidden = !j.check; if (j.check) $('checkLine').innerHTML = `Quick check: open <a href="${esc(j.check)}" target="_blank" rel="noopener">${esc(j.check)}</a> in Safari. It should say “Alienus inbox reachable ✓”.`;
+    if (j.check) $('checkLine').querySelector('a').onclick = (e) => { try { tg.openLink(j.check); e.preventDefault(); } catch { /* plain link */ } };
     $('more').innerHTML = j.platform === 'iphone' ? `<h3>Calendar push URL</h3><div class="copy"><code id="ctx">${esc(j.context)}</code><button type="button" data-copy="ctx">Copy</button></div><h3>Reminders-to-iPhone URL</h3><div class="copy"><code id="out">${esc(j.outbox)}</code><button type="button" data-copy="out">Copy</button></div>` : '';
     $('steps').innerHTML = j.steps.map((s) => `<h3>${esc(s.title)}</h3><ol>${s.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`).join('');
     $('scriptBox').hidden = !j.script; if (j.script) $('script').textContent = j.script;

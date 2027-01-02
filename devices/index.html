@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://telegram.org; connect-src https://*.supabase.co; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
 <title>Alienus devices</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="devices.css?v=108">
+<link rel="stylesheet" href="devices.css?v=110">
 </head>
 <body>
 <main>
@@ -21,8 +21,10 @@
   <section id="setupView" hidden>
     <h2 id="setupTitle">Setup</h2>
     <div class="warnbox">This key is shown <b>only now</b>. Copy it into the shortcut, then close this page. Anyone with it can send things to Alienus (nothing else); revoke it here any time.</div>
-    <h3>Header value (Authorization)</h3><div class="copy"><code id="key"></code><button type="button" data-copy="key">Copy</button></div><p class="hint">Paste it whole as the value of a header named Authorization. It already starts with “Bearer ”.</p>
-    <h3>Send to Alienus URL</h3><div class="copy"><code id="inbox"></code><button type="button" data-copy="inbox">Copy</button></div>
+    <h3>Send to Alienus URL</h3><div class="copy"><code id="inbox"></code><button type="button" data-copy="inbox">Copy</button></div><p class="hint" id="inboxHint">Your key is already inside this URL, so the Shortcut needs <b>no header</b>. Paste it as the URL of Get Contents of URL.</p>
+    <div id="backupBox" hidden><h3>Backup URL (if the one above ever fails)</h3><div class="copy"><code id="inboxBackup"></code><button type="button" data-copy="inboxBackup">Copy</button></div></div>
+    <p class="hint" id="checkLine" hidden></p>
+    <details id="hdrBox"><summary>Optional: header value (Authorization)</summary><div class="copy"><code id="key"></code><button type="button" data-copy="key">Copy</button></div><p class="hint">Only if you prefer a header: paste it whole as the value of a header named Authorization (with the plain URL, no key= in it). It already starts with “Bearer ”.</p></details>
     <div id="more"></div>
     <div id="steps"></div>
     <div id="scriptBox" hidden><h3>Send To script</h3><pre id="script"></pre><div class="copy"><button type="button" data-copy="script">Copy script</button></div></div>
@@ -30,6 +32,6 @@
   </section>
   <p id="note" class="note" hidden></p>
 </main>
-<script type="module" src="devices.js?v=108"></script>
+<script type="module" src="devices.js?v=110"></script>
 </body>
 </html>

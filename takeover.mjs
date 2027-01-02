@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import dns from 'node:dns';
+import https from 'node:https';
 
 export const SESSION_MAX_MS = 360 * 60_000; // v99: no fixed length (the worker ends it on Done, 30 min idle, or the 6 h job limit)
 export const ALLOWED_ORIGINS = ['https://plastic-dude.github.io'];
@@ -131,10 +133,45 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   }
   timing.tunnel_ms = Date.now() - t0; timing.tunnel_tries = why.length + (host ? 1 : 0);
   if (!host) { stop(); throw new Error(`the free tunnel did not come up (${why.join('; ')})`); }
-  // the quick tunnel needs a few seconds before its DNS name answers
-  let okN = 0; for (let i = 0; i < 30 && okN < 2; i++) { try { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); okN = r.status === 404 ? okN + 1 : 0; } catch { okN = 0; } if (okN < 2) await sleep(okN ? 700 : 1500); } // v102: two answers in a row (a fresh quick tunnel flaps at first)
+  // the quick tunnel needs a few seconds before its DNS name answers. v116: checked through public resolvers, not the
+  // runner's own (see waitTunnel).
+  const w = await waitTunnel(host);
+  timing.dns_ms = w.ms; timing.tunnel_check = w.how;
   timing.ready_ms = Date.now() - t0;
   const vncPs = () => { try { return String(spawnSync('sh', ['-c', "ps -eo pid,ppid,args | grep -E 'vnc' | grep -v grep | cut -c1-90"], { encoding: 'utf8', timeout: 3000 }).stdout ?? '').trim().split('\n').slice(0, 6); } catch { return []; } };
   const rebind = async (disp) => { const t = Date.now(); const before = vncPs(); const pid = vncProc?.pid ?? null; const down = await vncDown(); const mid = vncPs(); timing.server = await startVnc(disp); return { server: timing.server, down, display: disp, alive: vncProc ? vncProc.exitCode === null : false, ms: Date.now() - t, pid, ...(down !== 'down' ? { before, mid, after: vncPs() } : {}) }; }; // v109
   return { secrets: { wss: `wss://${host}/${path}`, full, view }, state, stop, timing, rebind };
 }
+
+/** v116: wait until a fresh quick tunnel answers (two 404s from our bridge in a row). Launches took 45 s longer now and
+ * then (2 of 17 on 2027-01-01/02, one of them the "slow Firefox" at 103 s): the old check fetched the host through the
+ * runner's resolver, whose first lookup came before the name existed, so every retry hit the cached "no such host" and
+ * the loop ran out all 30 tries x 1.5 s = 45 s (the screen then worked at once: the phone's resolver had no stale answer).
+ * Now the name is looked up through public resolvers (1.1.1.1 / 8.8.8.8) and the check connects to that address with the
+ * tunnel's name as SNI/Host, so no local cache is involved; the system path stays as a fallback. Capped at 30 s. */
+export async function waitTunnel(host, o = {}) {
+  const t0 = Date.now(), cap = o.capMs ?? 30_000;
+  const resolve = o.resolve ?? publicResolve, probe = o.probe ?? probeVia, sys = o.system ?? systemProbe, nap = o.sleep ?? sleep;
+  let okN = 0, ip = null, how = 'none', i = 0;
+  for (; okN < 2 && Date.now() - t0 < cap; i++) {
+    if (!ip) ip = await resolve(host).catch(() => null);
+    let st = ip ? await probe(ip, host).catch(() => 0) : 0;
+    if (st === 404) how = 'public';
+    else if (!ip || i % 3 === 2) { st = await sys(host).catch(() => 0); if (st === 404) how = 'system'; } // fallback path now and then
+    okN = st === 404 ? okN + 1 : 0;
+    if (okN < 2) await nap(okN ? 400 : (ip ? 700 : 1000));
+  }
+  return { ok: okN >= 2, ms: Date.now() - t0, how: okN >= 2 ? how : 'timeout', tries: i };
+}
+async function publicResolve(host) {
+  const r = new dns.promises.Resolver({ timeout: 2000, tries: 1 });
+  r.setServers(['1.1.1.1', '8.8.8.8', '1.0.0.1']);
+  const a = await r.resolve4(host); return a[0] ?? null;
+}
+function probeVia(ip, host) {
+  return new Promise((res) => {
+    const q = https.request({ host: ip, servername: host, port: 443, path: '/', method: 'GET', headers: { host }, timeout: 4000 }, (r) => { r.resume(); res(r.statusCode ?? 0); });
+    q.on('timeout', () => { q.destroy(); res(0); }); q.on('error', () => res(0)); q.end();
+  });
+}
+async function systemProbe(host) { const r = await fetch(`https://${host}/`, { signal: AbortSignal.timeout(4000) }); await r.body?.cancel().catch(() => {}); return r.status; }

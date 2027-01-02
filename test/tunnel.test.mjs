@@ -22,5 +22,9 @@ test('two answers in a row are needed (a fresh tunnel flaps) and it gives up at 
   const r = await waitTunnel('x', { resolve: async () => '1.2.3.4', probe: async () => seq[k++] ?? 0, system: async () => 0, sleep: async () => {} });
   assert.equal(r.ok, true); assert.equal(r.tries, 4);
   const t = await waitTunnel('x', { capMs: 30, resolve: async () => null, probe: async () => 0, system: async () => 0, sleep: (ms) => new Promise((z) => setTimeout(z, 5)) });
-  assert.equal(t.ok, false); assert.equal(t.how, 'timeout');
+  assert.equal(t.ok, false); assert.match(t.how, /^timeout/);
+});
+test('a failing public path never resets a working system path (staging 2027-01-02: every check timed out)', async () => {
+  const r = await waitTunnel('x', { resolve: async () => '1.2.3.4', probe: async () => 0, system: async () => 404, sleep: async () => {} });
+  assert.equal(r.ok, true); assert.equal(r.how, 'system'); assert.equal(r.tries, 2);
 });

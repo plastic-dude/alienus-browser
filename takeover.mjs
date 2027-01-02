@@ -152,16 +152,20 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
 export async function waitTunnel(host, o = {}) {
   const t0 = Date.now(), cap = o.capMs ?? 30_000;
   const resolve = o.resolve ?? publicResolve, probe = o.probe ?? probeVia, sys = o.system ?? systemProbe, nap = o.sleep ?? sleep;
-  let okN = 0, ip = null, how = 'none', i = 0;
+  let okN = 0, ip = null, how = 'none', i = 0, last = '';
   for (; okN < 2 && Date.now() - t0 < cap; i++) {
     if (!ip) ip = await resolve(host).catch(() => null);
     let st = ip ? await probe(ip, host).catch(() => 0) : 0;
     if (st === 404) how = 'public';
-    else if (!ip || i % 3 === 2) { st = await sys(host).catch(() => 0); if (st === 404) how = 'system'; } // fallback path now and then
+    else { // v116b: the public path failing must not reset a working system path (first staging run: every check timed out)
+      const s2 = await sys(host).catch(() => 0);
+      last = `p${st || (ip ? 'x' : 'nodns')}/s${s2 || 'x'}`;
+      if (s2 === 404) { st = 404; how = 'system'; }
+    }
     okN = st === 404 ? okN + 1 : 0;
     if (okN < 2) await nap(okN ? 400 : (ip ? 700 : 1000));
   }
-  return { ok: okN >= 2, ms: Date.now() - t0, how: okN >= 2 ? how : 'timeout', tries: i };
+  return { ok: okN >= 2, ms: Date.now() - t0, how: okN >= 2 ? how : `timeout ${last}`.slice(0, 24), tries: i };
 }
 async function publicResolve(host) {
   const r = new dns.promises.Resolver({ timeout: 2000, tries: 1 });

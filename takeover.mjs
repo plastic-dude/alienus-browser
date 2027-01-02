@@ -16,7 +16,10 @@ const VNC_PORT = 5900 + Math.floor(Math.random() * 50), BRIDGE_PORT = 6100 + Mat
 const rand = (n) => crypto.randomBytes(n).toString('base64url');
 const has = (cmd) => spawnSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }).status === 0;
 // v107: Debian/Ubuntu ship TigerVNC as x0tigervncserver / tigervncpasswd with x0vncserver / vncpasswd as alternatives
-const X0 = () => (has('x0vncserver') ? 'x0vncserver' : has('x0tigervncserver') ? 'x0tigervncserver' : null);
+// v109: the x0vncserver name is a Perl wrapper that forks the real X0tigervnc into the background, so the process we
+// start exits at once and SIGTERM to it stops nothing (seen on a live re-fit: the old server kept the port). The real
+// binary is started directly when it exists, and every server on our port is stopped by its command line as well.
+const X0 = () => (has('X0tigervnc') ? 'X0tigervnc' : has('x0vncserver') ? 'x0vncserver' : has('x0tigervncserver') ? 'x0tigervncserver' : null);
 const VPW = () => (has('vncpasswd') ? 'vncpasswd' : has('tigervncpasswd') ? 'tigervncpasswd' : null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -102,6 +105,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
     try { v.kill('SIGTERM'); } catch { /* gone */ }
     for (let i = 0; i < 30 && v.exitCode === null && v.signalCode === null; i++) await sleep(100);
     if (v.exitCode === null && v.signalCode === null) { try { v.kill('SIGKILL'); } catch { /* gone */ } await sleep(200); }
+    if (!(await portFree())) { spawnSync('sh', ['-c', `pkill -TERM -f -- '-rfbport ${VNC_PORT}( |$)' ; sleep 0.5; pkill -KILL -f -- '-rfbport ${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 5000 }); } // a forked wrapper child
     for (let i = 0; i < 30 && !(await portFree()); i++) await sleep(100); // the new server must get the port, not find the old one answering
     return (await portFree()) ? 'down' : 'port still busy';
   };
@@ -111,7 +115,7 @@ export async function startTakeover({ display = process.env.DISPLAY } = {}) {
   const br = await bridge(path, state);
   // v103: the quick tunnel is asked for up to twice: QUIC first, then HTTP/2 (UDP to Cloudflare's edge can be refused on a
   // runner). The reason cloudflared gave (URLs stripped, nothing secret) goes into the error so a failure is explained.
-  const stop = () => { state.closed = true; br.close(); for (const p of [...procs, vncProc]) { try { p?.kill('SIGTERM'); } catch { /* gone */ } } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
+  const stop = () => { state.closed = true; br.close(); for (const p of [...procs, vncProc]) { try { p?.kill('SIGTERM'); } catch { /* gone */ } } try { spawnSync('sh', ['-c', `pkill -TERM -f -- '-rfbport ${VNC_PORT}( |$)'`], { stdio: 'ignore', timeout: 3000 }); } catch { /* none */ } try { fs.rmSync(pf, { force: true }); } catch { /* gone */ } };
   let host = null; const why = [];
   for (const proto of ['quic', 'http2']) {
     const cf = spawn(tools.cloudflared, ['tunnel', '--no-autoupdate', '--protocol', proto, '--url', `http://127.0.0.1:${BRIDGE_PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
